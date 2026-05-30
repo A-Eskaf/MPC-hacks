@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+pandas
+numpy
+scipy
+pytest
+httpx
+python-multipart
