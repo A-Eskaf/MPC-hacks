@@ -1,94 +1,86 @@
 import React from 'react';
 import {exportUrl} from '../api';
 
-const RISK_COLORS = {
-    critical: '#EF4444',
-    high: '#F97316',
-    review: '#EAB308',
-    low: '#22C55E',
-};
-
-function StatBadge({label, value, color}) {
+function Stat({label, value, color}) {
     return (
-        <span className='flex items-center gap-1 text-sm'>
-            <span style={{color: color || '#8A95A8'}}>{label}:</span>
-            <span className='text-white font-semibold'>{value}</span>
-        </span>
+        <div className='text-xs'>
+            <div style={{color: '#8A95A8'}}>{label}</div>
+            <div style={{color: color || '#fff', fontWeight: 700}}>{value}</div>
+        </div>
     );
 }
 
-export default function TopBar({stats, showAudit, onToggleAudit}) {
-    const flagged = stats?.flagged ?? '…';
-    const reviewed = stats?.reviewed ?? '…';
-    const confirmed = stats?.confirmed ?? '…';
-    const dismissed = stats?.dismissed ?? '…';
-    const remaining = stats?.remaining ?? '…';
-
+export default function TopBar({
+    stats,
+    showAudit,
+    onToggleAudit,
+    onToggleTuning,
+    showTuning,
+}) {
     return (
         <header
-            className='flex items-center justify-between px-6 h-16 shrink-0'
+            className='h-16 px-5 flex items-center justify-between'
             style={{
                 background: '#121D30',
-                borderBottom: '1px solid rgba(255,255,255,0.10)',
+                borderBottom: '1px solid rgba(255,255,255,0.1)',
             }}
         >
-            {/* Left: brand */}
             <div className='flex items-center gap-3'>
-                <span className='text-white font-bold text-lg tracking-tight'>
-                    Valsoft
-                </span>
-                <span style={{color: '#8A95A8', fontWeight: 400}}>
-                    Fraud Hunter
-                </span>
+                <div className='text-white font-bold text-lg'>Valsoft</div>
+                <div style={{color: '#8A95A8'}}>Fraud Hunter</div>
             </div>
 
-            {/* Centre: stats */}
-            <div className='flex items-center gap-5'>
-                <StatBadge
+            <div className='flex items-center gap-4'>
+                <Stat
                     label='Flagged'
-                    value={flagged}
-                    color={RISK_COLORS.high}
+                    value={stats?.flagged ?? '...'}
+                    color='#F97316'
                 />
-                <span style={{color: 'rgba(255,255,255,0.15)'}}>·</span>
-                <StatBadge label='Reviewed' value={reviewed} />
-                <span style={{color: 'rgba(255,255,255,0.15)'}}>·</span>
-                <StatBadge
-                    label='Confirmed'
-                    value={confirmed}
-                    color={RISK_COLORS.critical}
+                <Stat label='Reviewed' value={stats?.reviewed ?? '...'} />
+                <Stat
+                    label='Escalated'
+                    value={stats?.escalated ?? '...'}
+                    color='#EF4444'
                 />
-                <span style={{color: 'rgba(255,255,255,0.15)'}}>·</span>
-                <StatBadge
+                <Stat
                     label='Dismissed'
-                    value={dismissed}
-                    color={RISK_COLORS.low}
+                    value={stats?.dismissed ?? '...'}
+                    color='#8A95A8'
                 />
-                <span style={{color: 'rgba(255,255,255,0.15)'}}>·</span>
-                <StatBadge
-                    label='Remaining'
-                    value={remaining}
-                    color={RISK_COLORS.review}
+                <Stat
+                    label='Cutoff'
+                    value={stats?.active_cutoff ?? '...'}
+                    color='#EAB308'
                 />
             </div>
 
-            {/* Right: buttons */}
-            <div className='flex items-center gap-3'>
+            <div className='flex items-center gap-2'>
                 <a
                     href={exportUrl()}
-                    download='transactions_flagged.csv'
-                    className='px-3 py-1.5 text-xs rounded'
+                    className='px-3 py-1.5 rounded text-xs'
                     style={{
-                        border: '1px solid rgba(255,255,255,0.15)',
+                        border: '1px solid rgba(255,255,255,0.2)',
                         color: '#8A95A8',
                     }}
                 >
-                    Export CSV
+                    Export Flags CSV
                 </a>
                 <button
-                    onClick={onToggleAudit}
-                    className='px-3 py-1.5 text-xs rounded transition-colors'
+                    onClick={onToggleTuning}
+                    className='px-3 py-1.5 rounded text-xs'
                     style={{
-                        border: '1px solid rgba(255,255,255,0.15)',
+                        border: '1px solid rgba(255,255,255,0.2)',
+                        color: showTuning ? '#fff' : '#8A95A8',
+                        background: showTuning ? '#1A6BFF' : 'transparent',
+                    }}
+                >
+                    Settings
+                </button>
+                <button
+                    onClick={onToggleAudit}
+                    className='px-3 py-1.5 rounded text-xs'
+                    style={{
+                        border: '1px solid rgba(255,255,255,0.2)',
                         color: showAudit ? '#fff' : '#8A95A8',
                         background: showAudit ? '#1A6BFF' : 'transparent',
                     }}

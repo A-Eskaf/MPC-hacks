@@ -22,6 +22,11 @@ export function useKeyboardNav({
     onEscalate,
     onUndo,
     onHelp,
+    onFocusSearch,
+    onEscape,
+    onTabJump,
+    onCardTimelineLeft,
+    onCardTimelineRight,
 }) {
     const handler = useCallback(
         (e) => {
@@ -57,6 +62,25 @@ export function useKeyboardNav({
                 case '?':
                     onHelp();
                     break;
+                case '/':
+                    onFocusSearch?.();
+                    break;
+                case 'escape':
+                    onEscape?.();
+                    break;
+                case '1':
+                case '2':
+                case '3':
+                case '4':
+                case '5':
+                    onTabJump?.(Number(e.key) - 1);
+                    break;
+                case 'arrowleft':
+                    onCardTimelineLeft?.();
+                    break;
+                case 'arrowright':
+                    onCardTimelineRight?.();
+                    break;
                 default:
                     return;
             }
@@ -71,6 +95,11 @@ export function useKeyboardNav({
             onEscalate,
             onUndo,
             onHelp,
+            onFocusSearch,
+            onEscape,
+            onTabJump,
+            onCardTimelineLeft,
+            onCardTimelineRight,
         ],
     );
 

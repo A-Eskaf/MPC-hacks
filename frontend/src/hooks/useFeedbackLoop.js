@@ -1,76 +1,108 @@
-import {useCallback, useRef, useState} from 'react';
+import {useCallback, useMemo, useState} from 'react';
 
-/**
- * useFeedbackLoop — maintains in-memory score adjustments after dismissals.
- *
- * On dismiss: finds all transactions sharing ≥2 reason_codes with the
- * dismissed transaction and decrements their display score by 8.
- * On undo: reverses the last adjustment batch.
- *
- * Exposes:
- *   getAdjustedScore(txId, baseScore)  → number
- *   applyDismiss(dismissedTx, allTxs)  → void
- *   undoLast()                         → void
- *   hasUndo                            → bool
- */
-export function useFeedbackLoop() {
-    // adjustments: Map<tx_id, cumulative_delta>
-    const [adjustments, setAdjustments] = useState(new Map());
-    // history of batches for undo
-    const history = useRef([]);
+function riskLabelFor(score) {
+    if (score >= 75) return 'critical';
+    if (score >= 55) return 'high';
+    if (score >= 35) return 'review';
+    return 'low';
+}
 
-    const getAdjustedScore = useCallback(
+export function useFeedbackLoop(transactions) {
+    const [adjustments, setAdjustments] = useState(() => new Map());
+    const [history, setHistory] = useState([]);
+
+    const txById = useMemo(() => {
+        const idx = new Map();
+        for (const tx of transactions || []) {
+            idx.set(tx.transaction_id, tx);
+        }
+        return idx;
+    }, [transactions]);
+
+    const getDisplayScore = useCallback(
         (txId, baseScore) => {
             const delta = adjustments.get(txId) || 0;
-            return Math.max(0, Math.min(100, baseScore + delta));
+            return Math.max(0, Math.min(100, Number(baseScore) + delta));
         },
         [adjustments],
     );
 
-    const applyDismiss = useCallback((dismissedTx, allTxs) => {
-        const dismissedCodes = new Set(dismissedTx.reason_codes || []);
-        const batch = [];
+    const getDisplayRiskLabel = useCallback(
+        (txId, baseScore) => riskLabelFor(getDisplayScore(txId, baseScore)),
+        [getDisplayScore],
+    );
 
-        for (const tx of allTxs) {
-            if (tx.transaction_id === dismissedTx.transaction_id) continue;
-            const shared = (tx.reason_codes || []).filter((c) =>
-                dismissedCodes.has(c),
-            );
-            if (shared.length >= 2) {
-                batch.push(tx.transaction_id);
+    const submitAction = useCallback(
+        (txId, action) => {
+            const pivot = txById.get(txId);
+            if (!pivot) return {affected_count: 0, affected_tx_ids: []};
+
+            if (!['dismiss', 'escalate'].includes(action)) {
+                setHistory((prev) => [...prev, {txId, action, deltas: []}]);
+                return {affected_count: 0, affected_tx_ids: []};
             }
-        }
 
-        if (batch.length === 0) return;
+            const pivotCodes = new Set(pivot.reason_codes || []);
+            const deltas = [];
+            const affectedIds = [];
+            const deltaValue = action === 'dismiss' ? -8 : 5;
 
-        setAdjustments((prev) => {
-            const next = new Map(prev);
-            for (const id of batch) {
-                next.set(id, (next.get(id) || 0) - 8);
-            }
-            return next;
-        });
-        history.current.push(batch);
-    }, []);
-
-    const undoLast = useCallback(() => {
-        const last = history.current.pop();
-        if (!last) return;
-        setAdjustments((prev) => {
-            const next = new Map(prev);
-            for (const id of last) {
-                const cur = next.get(id) || 0;
-                if (cur + 8 === 0) {
-                    next.delete(id);
-                } else {
-                    next.set(id, cur + 8);
+            for (const tx of transactions || []) {
+                if (tx.transaction_id === txId) continue;
+                if (!tx.is_flagged) continue;
+                const shared = (tx.reason_codes || []).filter((c) =>
+                    pivotCodes.has(c),
+                );
+                if (shared.length >= 2) {
+                    deltas.push({txId: tx.transaction_id, delta: deltaValue});
+                    affectedIds.push(tx.transaction_id);
                 }
             }
-            return next;
-        });
-    }, []);
 
-    const hasUndo = history.current.length > 0;
+            if (deltas.length > 0) {
+                setAdjustments((prev) => {
+                    const next = new Map(prev);
+                    for (const d of deltas) {
+                        next.set(d.txId, (next.get(d.txId) || 0) + d.delta);
+                    }
+                    return next;
+                });
+            }
 
-    return {getAdjustedScore, applyDismiss, undoLast, hasUndo};
+            setHistory((prev) => [...prev, {txId, action, deltas}]);
+            return {
+                affected_count: affectedIds.length,
+                affected_tx_ids: affectedIds,
+            };
+        },
+        [transactions, txById],
+    );
+
+    const undoLast = useCallback(() => {
+        if (history.length === 0) return;
+        const last = history[history.length - 1];
+
+        if (last.deltas.length) {
+            setAdjustments((prev) => {
+                const next = new Map(prev);
+                for (const d of last.deltas) {
+                    const current = next.get(d.txId) || 0;
+                    const reverted = current - d.delta;
+                    if (reverted === 0) next.delete(d.txId);
+                    else next.set(d.txId, reverted);
+                }
+                return next;
+            });
+        }
+
+        setHistory((prev) => prev.slice(0, -1));
+    }, [history]);
+
+    return {
+        getDisplayScore,
+        getDisplayRiskLabel,
+        submitAction,
+        undoLast,
+        canUndo: history.length > 0,
+    };
 }

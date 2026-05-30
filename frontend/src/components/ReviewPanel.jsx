@@ -1,5 +1,6 @@
-import React, {useState} from 'react';
+import React, {useMemo, useState} from 'react';
 
+const TABS = ['Card', 'Device', 'IP', 'Merchant', 'Timeline'];
 const RISK_COLORS = {
     critical: '#EF4444',
     high: '#F97316',
@@ -7,491 +8,504 @@ const RISK_COLORS = {
     low: '#22C55E',
 };
 
-function Badge({label, value, mono}) {
+function ContextTable({rows, columns}) {
+    if (!rows || rows.length === 0) {
+        return (
+            <div className='text-xs p-3' style={{color: '#8A95A8'}}>
+                No rows
+            </div>
+        );
+    }
     return (
-        <span
-            className='inline-flex flex-col items-center px-3 py-1.5 rounded text-xs'
-            style={{
-                background: 'rgba(255,255,255,0.05)',
-                border: '1px solid rgba(255,255,255,0.08)',
-            }}
-        >
-            <span style={{color: '#8A95A8'}}>{label}</span>
-            <span
-                className={`mt-0.5 text-white font-medium ${mono ? 'font-mono' : ''}`}
-            >
-                {value}
-            </span>
-        </span>
+        <div className='overflow-x-auto'>
+            <table className='w-full text-xs'>
+                <thead>
+                    <tr style={{background: '#152035'}}>
+                        {columns.map((c) => (
+                            <th
+                                key={c.key}
+                                className='px-2 py-1.5 text-left'
+                                style={{color: '#8A95A8', fontWeight: 500}}
+                            >
+                                {c.label}
+                            </th>
+                        ))}
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows.map((r, idx) => (
+                        <tr
+                            key={r.transaction_id || idx}
+                            style={{
+                                borderTop: '1px solid rgba(255,255,255,0.06)',
+                                background: r.is_current
+                                    ? 'rgba(26,107,255,0.15)'
+                                    : 'transparent',
+                            }}
+                        >
+                            {columns.map((c) => (
+                                <td
+                                    key={c.key}
+                                    className='px-2 py-1.5'
+                                    style={{color: '#C8D0DE'}}
+                                >
+                                    {String(r[c.key] ?? '')}
+                                </td>
+                            ))}
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+        </div>
     );
 }
 
-function SignalPill({family, score, reason}) {
-    const [show, setShow] = useState(false);
-    const label = family.replace(/_/g, ' ').toLowerCase();
+function Badge({label, value}) {
     return (
-        <div className='relative inline-block'>
-            <button
-                className='inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-opacity'
-                style={{
-                    background: 'rgba(26,107,255,0.15)',
-                    border: '1px solid rgba(26,107,255,0.35)',
-                    color: '#7CB3FF',
-                }}
-                onMouseEnter={() => setShow(true)}
-                onMouseLeave={() => setShow(false)}
-                onClick={() => setShow((v) => !v)}
-            >
-                {label}
-                <span
-                    className='rounded px-1 py-0.5 text-white font-bold text-xs'
-                    style={{background: '#1A6BFF'}}
-                >
-                    +{score}
-                </span>
-            </button>
-            {show && reason && (
-                <div
-                    className='absolute bottom-full mb-1 left-0 z-50 max-w-xs rounded p-2 text-xs shadow-lg'
-                    style={{
-                        background: '#0B1221',
-                        border: '1px solid rgba(255,255,255,0.15)',
-                        color: '#fff',
-                        whiteSpace: 'normal',
-                        minWidth: 220,
-                    }}
-                >
-                    {reason}
-                </div>
-            )}
+        <div
+            className='text-xs px-2 py-1 rounded'
+            style={{background: 'rgba(255,255,255,0.06)'}}
+        >
+            <span style={{color: '#8A95A8'}}>{label}: </span>
+            <span style={{color: '#fff'}}>{value}</span>
         </div>
     );
 }
 
 export default function ReviewPanel({
     transaction,
-    allTransactions,
+    activeTabIndex,
+    onTabChange,
+    cardTimelineIndex,
+    setCardTimelineIndex,
     onApprove,
     onDismiss,
     onEscalate,
     onUndo,
-    hasUndo,
+    canUndo,
     toast,
-    getAdjustedScore,
 }) {
+    const [cardContextExpanded, setCardContextExpanded] = useState(
+        () => sessionStorage.getItem('fh.cardContextExpanded') === 'true',
+    );
+
+    const setExpanded = (next) => {
+        setCardContextExpanded(next);
+        sessionStorage.setItem('fh.cardContextExpanded', String(next));
+    };
+
     if (!transaction) {
         return (
             <main
                 className='flex-1 flex items-center justify-center'
                 style={{background: '#0B1221'}}
             >
-                <div className='text-center' style={{color: '#8A95A8'}}>
-                    <div className='text-4xl mb-3'>🔍</div>
-                    <div className='text-sm'>
-                        Select a transaction from the queue to review
-                    </div>
-                    <div
-                        className='text-xs mt-2'
-                        style={{color: 'rgba(255,255,255,0.2)'}}
-                    >
-                        Press J / K to navigate
-                    </div>
+                <div style={{color: '#8A95A8'}}>
+                    Select a transaction to review
                 </div>
             </main>
         );
     }
 
-    const tx = transaction;
-    const score = getAdjustedScore(tx.transaction_id, tx.fraud_score);
-    const risk = tx.risk_label;
-    const amount = Number(tx.amount);
-    const amountColor = score >= 45 ? RISK_COLORS.high : '#fff';
+    const ctx = transaction.supporting_evidence?.context || {};
+    const cardCtx = ctx.card || {before: [], after: []};
+    const deviceCtx = ctx.device || {before: [], after: []};
+    const ipCtx = ctx.ip || {before: [], after: [], unique_devices: 0};
+    const merchantCtx = ctx.merchant || {
+        before: [],
+        after: [],
+        median_amount: 0,
+        p90_amount: 0,
+    };
+    const timelineCtx = ctx.timeline || {
+        summary: {cards: 0, devices: 0, ips: 0},
+        rows: [],
+    };
 
-    // Card context: find other txns for this card
-    const cardTxns = allTransactions
-        .filter(
-            (t) =>
-                t.card_id === tx.card_id &&
-                t.transaction_id !== tx.transaction_id,
-        )
-        .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
-        .slice(0, 5);
+    const timelineTiles = useMemo(() => {
+        const rows = cardCtx.before.concat(cardCtx.after);
+        return rows.slice(0, 12);
+    }, [cardCtx]);
 
-    const cardMedian = tx.supporting_evidence?.card_median_amount;
-    const cardPriorCats = tx.supporting_evidence?.prior_categories || [];
-    const cardCountries =
-        tx.supporting_evidence?.card_merchant_country_history || [];
-
-    // Cross-card signals
-    const deviceCount = tx.supporting_evidence?.device_card_count;
-    const ipCount = tx.supporting_evidence?.ip_card_count;
-    const merchantBurst = tx.supporting_evidence?.merchant_unique_cards_24h;
-
-    // Signal breakdown for pills
-    const signals = tx.signal_breakdown || [];
-
-    // Map family → first matching human reason
-    const familyReasonMap = {};
-    const codes = tx.reason_codes || [];
-    const reasons = tx.human_readable_reasons || [];
-    signals.forEach((sig) => {
-        const matchingReason = reasons.find(
-            (r) =>
-                sig.family
-                    .toLowerCase()
-                    .includes(r.toLowerCase().slice(0, 5)) || r.length > 0,
-        );
-        familyReasonMap[sig.family] =
-            reasons[signals.indexOf(sig)] || reasons[0] || '';
-    });
-
-    // Timestamp display
-    const tsDisplay = tx.timestamp
-        ? new Date(tx.timestamp).toLocaleString()
-        : tx.timestamp;
+    const selectedTile = timelineTiles[cardTimelineIndex] || null;
 
     return (
         <main
             className='flex-1 flex flex-col overflow-hidden'
             style={{background: '#0B1221', position: 'relative'}}
         >
-            {/* Toast */}
             {toast && (
                 <div
-                    className='fixed top-4 right-4 z-50 rounded px-4 py-2 text-sm text-white shadow-lg'
-                    style={{
-                        background: '#1A6BFF',
-                        border: '1px solid rgba(255,255,255,0.15)',
-                        maxWidth: 360,
-                    }}
+                    className='fixed top-4 right-4 z-50 rounded px-3 py-2 text-xs whitespace-pre-line'
+                    style={{background: '#1A6BFF', color: '#fff'}}
                 >
                     {toast}
                 </div>
             )}
 
-            <div className='flex-1 overflow-y-auto px-8 py-6'>
-                {/* Header: amount */}
-                <div className='flex items-start justify-between mb-6'>
+            <div className='px-6 py-5 overflow-y-auto flex-1'>
+                <div className='flex items-start justify-between'>
                     <div>
-                        <div
-                            className='text-5xl font-bold'
-                            style={{color: amountColor}}
-                        >
-                            ${amount.toFixed(2)}
+                        <div className='text-4xl font-bold text-white'>
+                            ${Number(transaction.amount).toFixed(2)}
                         </div>
                         <div
-                            className='mt-1 text-sm'
+                            className='text-xs mt-1 font-mono'
                             style={{color: '#8A95A8'}}
                         >
-                            {tx.transaction_id}
+                            {transaction.transaction_id}
                         </div>
                     </div>
-                    <div
-                        className='flex flex-col items-end gap-1'
-                        style={{color: '#8A95A8', fontSize: 12}}
-                    >
-                        <span
-                            className='uppercase font-bold text-xs px-2 py-1 rounded'
+                    <div className='text-right'>
+                        <div
+                            className='uppercase text-xs px-2 py-1 rounded inline-block'
                             style={{
-                                background: RISK_COLORS[risk],
-                                color: '#fff',
+                                background:
+                                    RISK_COLORS[transaction.risk_label] ||
+                                    '#555',
                             }}
                         >
-                            {risk}
-                        </span>
-                        <span>Score: {score}</span>
+                            {transaction.risk_label}
+                        </div>
+                        <div
+                            className='text-sm mt-1'
+                            style={{color: '#C8D0DE'}}
+                        >
+                            Score {transaction.fraud_score}
+                        </div>
                     </div>
                 </div>
 
-                {/* Metadata badges */}
-                <div className='flex flex-wrap gap-2 mb-6'>
-                    <Badge label='Merchant' value={tx.merchant_name} />
-                    <Badge label='Category' value={tx.merchant_category} />
-                    <Badge label='Channel' value={tx.channel} />
+                <div className='mt-3 flex flex-wrap gap-2'>
+                    <Badge label='Card' value={transaction.card_id} />
+                    <Badge label='Channel' value={transaction.channel} />
+                    <Badge label='Merchant' value={transaction.merchant_name} />
+                    <Badge
+                        label='Category'
+                        value={transaction.merchant_category}
+                    />
                     <Badge
                         label='Country'
-                        value={`${tx.cardholder_country} → ${tx.merchant_country}`}
+                        value={`${transaction.cardholder_country} -> ${transaction.merchant_country}`}
                     />
-                    <Badge label='Timestamp' value={tsDisplay} />
-                    {tx.device_id && (
-                        <Badge label='Device' value={tx.device_id} mono />
-                    )}
+                    <Badge
+                        label='Timestamp'
+                        value={new Date(transaction.timestamp).toLocaleString()}
+                    />
                 </div>
 
-                {/* Card context */}
-                <div
-                    className='rounded p-4 mb-6'
-                    style={{
-                        background: '#152035',
-                        border: '1px solid rgba(255,255,255,0.08)',
-                    }}
-                >
-                    <div
-                        className='text-xs font-semibold mb-2 uppercase tracking-wider'
-                        style={{color: '#8A95A8'}}
-                    >
-                        Card Context — {tx.card_id}
+                <div className='mt-4'>
+                    <div className='text-xs mb-1' style={{color: '#8A95A8'}}>
+                        Signals fired
                     </div>
-                    <div className='flex flex-wrap gap-4 text-xs'>
-                        {cardMedian != null && (
-                            <span style={{color: '#fff'}}>
-                                Median:{' '}
-                                <strong>${cardMedian.toFixed(2)}</strong>
-                            </span>
-                        )}
-                        {cardPriorCats.length > 0 && (
-                            <span style={{color: '#fff'}}>
-                                Categories:{' '}
-                                <strong>
-                                    {cardPriorCats.slice(0, 5).join(', ')}
-                                </strong>
-                            </span>
-                        )}
-                        {cardCountries.length > 0 && (
-                            <span style={{color: '#fff'}}>
-                                Merchant countries:{' '}
-                                <strong>{cardCountries.join(', ')}</strong>
-                            </span>
-                        )}
-                        {tx.supporting_evidence?.prior_channels && (
-                            <span style={{color: '#fff'}}>
-                                Channels:{' '}
-                                <strong>
-                                    {tx.supporting_evidence.prior_channels.join(
-                                        ', ',
-                                    )}
-                                </strong>
-                            </span>
-                        )}
-                        {deviceCount != null && (
-                            <span
-                                style={{
-                                    color:
-                                        deviceCount >= 4
-                                            ? RISK_COLORS.critical
-                                            : RISK_COLORS.review,
-                                }}
-                            >
-                                Device used by {deviceCount} cards
-                            </span>
-                        )}
-                        {ipCount != null && (
-                            <span style={{color: RISK_COLORS.review}}>
-                                IP used by {ipCount} cards
-                            </span>
-                        )}
-                        {merchantBurst != null && merchantBurst >= 6 && (
-                            <span style={{color: RISK_COLORS.high}}>
-                                Merchant burst: {merchantBurst} cards/24h
-                            </span>
-                        )}
-                    </div>
-                </div>
-
-                {/* Score bar + signal pills */}
-                <div className='mb-6'>
-                    <div
-                        className='flex justify-between text-xs mb-1'
-                        style={{color: '#8A95A8'}}
-                    >
-                        <span>Fraud Score</span>
-                        <span className='text-white font-bold'>
-                            {score} / 100
-                        </span>
-                    </div>
-                    <div
-                        className='h-2 rounded-full overflow-hidden'
-                        style={{background: 'rgba(255,255,255,0.08)'}}
-                    >
-                        <div
-                            className='h-full rounded-full transition-all'
-                            style={{
-                                width: `${score}%`,
-                                background: RISK_COLORS[risk] || '#888',
-                            }}
-                        />
-                    </div>
-                    <div className='flex flex-wrap gap-2 mt-3'>
-                        {signals.map((sig) => (
-                            <SignalPill
-                                key={sig.family}
-                                family={sig.family}
-                                score={sig.score}
-                                reason={reasons[signals.indexOf(sig)] || ''}
-                            />
-                        ))}
-                    </div>
-                    {reasons.length > 0 && (
-                        <div className='mt-3 space-y-1'>
-                            {reasons.map((r, i) => (
+                    <div className='space-y-1'>
+                        {(transaction.human_readable_reasons || []).map(
+                            (r, i) => (
                                 <div
                                     key={i}
-                                    className='text-xs rounded px-3 py-1.5'
+                                    className='text-xs px-3 py-1.5 rounded'
                                     style={{
-                                        background: 'rgba(255,255,255,0.04)',
+                                        background: 'rgba(255,255,255,0.06)',
                                         color: '#C8D0DE',
                                     }}
                                 >
                                     {r}
                                 </div>
-                            ))}
+                            ),
+                        )}
+                    </div>
+                </div>
+
+                <div className='mt-5'>
+                    <div className='flex items-center gap-2'>
+                        {TABS.map((tab, idx) => (
+                            <button
+                                key={tab}
+                                onClick={() => onTabChange(idx)}
+                                className='px-3 py-1.5 text-xs rounded'
+                                style={{
+                                    background:
+                                        activeTabIndex === idx
+                                            ? '#1A6BFF'
+                                            : 'rgba(255,255,255,0.06)',
+                                    color:
+                                        activeTabIndex === idx
+                                            ? '#fff'
+                                            : '#8A95A8',
+                                }}
+                            >
+                                {idx + 1}. {tab}
+                            </button>
+                        ))}
+                    </div>
+
+                    <div
+                        className='mt-3 rounded'
+                        style={{border: '1px solid rgba(255,255,255,0.1)'}}
+                    >
+                        {activeTabIndex === 0 && (
+                            <>
+                                <div
+                                    className='text-xs p-2'
+                                    style={{color: '#8A95A8'}}
+                                >
+                                    Recent card timeline (other transactions)
+                                </div>
+                                <ContextTable
+                                    rows={cardCtx.before.concat(cardCtx.after)}
+                                    columns={[
+                                        {
+                                            key: 'delta_minutes',
+                                            label: 'dT(min)',
+                                        },
+                                        {key: 'transaction_id', label: 'tx_id'},
+                                        {
+                                            key: 'merchant_name',
+                                            label: 'merchant',
+                                        },
+                                        {key: 'amount', label: 'amount'},
+                                        {key: 'is_flagged', label: 'flagged'},
+                                    ]}
+                                />
+                                {timelineTiles.length > 0 && (
+                                    <div
+                                        className='p-2 text-xs'
+                                        style={{color: '#8A95A8'}}
+                                    >
+                                        Timeline tiles (use left/right):
+                                        <div className='mt-1 flex gap-1 overflow-x-auto'>
+                                            {timelineTiles.map((t, i) => (
+                                                <button
+                                                    key={`${t.transaction_id}-${i}`}
+                                                    onClick={() =>
+                                                        setCardTimelineIndex(i)
+                                                    }
+                                                    className='px-2 py-1 rounded text-xs whitespace-nowrap'
+                                                    style={{
+                                                        background:
+                                                            i ===
+                                                            cardTimelineIndex
+                                                                ? '#1A6BFF'
+                                                                : 'rgba(255,255,255,0.08)',
+                                                        color:
+                                                            i ===
+                                                            cardTimelineIndex
+                                                                ? '#fff'
+                                                                : '#C8D0DE',
+                                                    }}
+                                                >
+                                                    {t.transaction_id}
+                                                </button>
+                                            ))}
+                                        </div>
+                                        {selectedTile && (
+                                            <div
+                                                className='mt-2'
+                                                style={{color: '#C8D0DE'}}
+                                            >
+                                                {selectedTile.transaction_id} at{' '}
+                                                {selectedTile.delta_minutes}m: $
+                                                {selectedTile.amount}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </>
+                        )}
+
+                        {activeTabIndex === 1 && (
+                            <ContextTable
+                                rows={deviceCtx.before.concat(deviceCtx.after)}
+                                columns={[
+                                    {key: 'delta_minutes', label: 'dT(min)'},
+                                    {key: 'card_id', label: 'card'},
+                                    {key: 'amount', label: 'amount'},
+                                    {key: 'merchant_name', label: 'merchant'},
+                                    {key: 'is_flagged', label: 'flagged'},
+                                ]}
+                            />
+                        )}
+
+                        {activeTabIndex === 2 && (
+                            <>
+                                <div
+                                    className='p-2 text-xs'
+                                    style={{color: '#C8D0DE'}}
+                                >
+                                    Unique devices from this IP:{' '}
+                                    {ipCtx.unique_devices ?? 0}
+                                    {(ipCtx.unique_devices ?? 0) <= 2 && (
+                                        <span style={{color: '#EAB308'}}>
+                                            {' '}
+                                            - Low device diversity
+                                        </span>
+                                    )}
+                                </div>
+                                <ContextTable
+                                    rows={ipCtx.before.concat(ipCtx.after)}
+                                    columns={[
+                                        {
+                                            key: 'delta_minutes',
+                                            label: 'dT(min)',
+                                        },
+                                        {key: 'card_id', label: 'card'},
+                                        {key: 'amount', label: 'amount'},
+                                        {
+                                            key: 'merchant_name',
+                                            label: 'merchant',
+                                        },
+                                        {key: 'is_flagged', label: 'flagged'},
+                                    ]}
+                                />
+                            </>
+                        )}
+
+                        {activeTabIndex === 3 && (
+                            <>
+                                <div
+                                    className='p-2 text-xs'
+                                    style={{color: '#C8D0DE'}}
+                                >
+                                    Merchant median $
+                                    {merchantCtx.median_amount ?? 0} | p90 $
+                                    {merchantCtx.p90_amount ?? 0} | this tx is{' '}
+                                    {merchantCtx.current_multiple_vs_median ??
+                                        0}
+                                    x median
+                                </div>
+                                <ContextTable
+                                    rows={merchantCtx.before.concat(
+                                        merchantCtx.after,
+                                    )}
+                                    columns={[
+                                        {
+                                            key: 'delta_minutes',
+                                            label: 'dT(min)',
+                                        },
+                                        {key: 'card_id', label: 'card'},
+                                        {key: 'amount', label: 'amount'},
+                                        {key: 'channel', label: 'channel'},
+                                        {key: 'is_flagged', label: 'flagged'},
+                                    ]}
+                                />
+                            </>
+                        )}
+
+                        {activeTabIndex === 4 && (
+                            <>
+                                <div
+                                    className='p-2 text-xs'
+                                    style={{color: '#C8D0DE'}}
+                                >
+                                    In +/-30min window:{' '}
+                                    {timelineCtx.summary?.cards ?? 0} cards,{' '}
+                                    {timelineCtx.summary?.devices ?? 0} devices,{' '}
+                                    {timelineCtx.summary?.ips ?? 0} IPs.
+                                    {(timelineCtx.summary?.devices ?? 0) ===
+                                        1 &&
+                                        (timelineCtx.summary?.cards ?? 0) >
+                                            3 && (
+                                            <span style={{color: '#EF4444'}}>
+                                                {' '}
+                                                Single device, multiple cards -
+                                                coordinated activity.
+                                            </span>
+                                        )}
+                                </div>
+                                <ContextTable
+                                    rows={timelineCtx.rows || []}
+                                    columns={[
+                                        {
+                                            key: 'delta_minutes',
+                                            label: 'dT(min)',
+                                        },
+                                        {key: 'card_id', label: 'card'},
+                                        {key: 'device_id', label: 'device'},
+                                        {key: 'ip_address', label: 'ip'},
+                                        {
+                                            key: 'merchant_name',
+                                            label: 'merchant',
+                                        },
+                                        {key: 'amount', label: 'amount'},
+                                        {key: 'is_flagged', label: 'flagged'},
+                                    ]}
+                                />
+                            </>
+                        )}
+                    </div>
+                </div>
+
+                <div
+                    className='mt-4 rounded p-3'
+                    style={{
+                        background: '#121D30',
+                        border: '1px solid rgba(255,255,255,0.1)',
+                    }}
+                >
+                    <button
+                        onClick={() => setExpanded(!cardContextExpanded)}
+                        className='text-xs'
+                        style={{color: '#8A95A8'}}
+                    >
+                        {cardContextExpanded ? 'Hide' : 'Show'} card context
+                    </button>
+                    {cardContextExpanded && (
+                        <div
+                            className='mt-2 text-xs'
+                            style={{color: '#C8D0DE'}}
+                        >
+                            {transaction.card_id} | median spend $
+                            {transaction.supporting_evidence
+                                ?.card_median_amount ?? 0}{' '}
+                            | prior countries{' '}
+                            {(
+                                transaction.supporting_evidence
+                                    ?.card_merchant_country_history || []
+                            ).join(', ') || 'n/a'}
                         </div>
                     )}
                 </div>
-
-                {/* Related transactions on this card */}
-                {cardTxns.length > 0 && (
-                    <div>
-                        <div
-                            className='text-xs font-semibold mb-2 uppercase tracking-wider'
-                            style={{color: '#8A95A8'}}
-                        >
-                            Recent transactions — {tx.card_id}
-                        </div>
-                        <div
-                            className='rounded overflow-hidden'
-                            style={{border: '1px solid rgba(255,255,255,0.08)'}}
-                        >
-                            <table className='w-full text-xs'>
-                                <thead>
-                                    <tr style={{background: '#152035'}}>
-                                        <th
-                                            className='px-3 py-2 text-left'
-                                            style={{
-                                                color: '#8A95A8',
-                                                fontWeight: 500,
-                                            }}
-                                        >
-                                            ID
-                                        </th>
-                                        <th
-                                            className='px-3 py-2 text-left'
-                                            style={{
-                                                color: '#8A95A8',
-                                                fontWeight: 500,
-                                            }}
-                                        >
-                                            Merchant
-                                        </th>
-                                        <th
-                                            className='px-3 py-2 text-right'
-                                            style={{
-                                                color: '#8A95A8',
-                                                fontWeight: 500,
-                                            }}
-                                        >
-                                            Amount
-                                        </th>
-                                        <th
-                                            className='px-3 py-2 text-right'
-                                            style={{
-                                                color: '#8A95A8',
-                                                fontWeight: 500,
-                                            }}
-                                        >
-                                            Score
-                                        </th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {cardTxns.map((t) => (
-                                        <tr
-                                            key={t.transaction_id}
-                                            style={{
-                                                borderTop:
-                                                    '1px solid rgba(255,255,255,0.04)',
-                                            }}
-                                        >
-                                            <td
-                                                className='px-3 py-1.5 font-mono'
-                                                style={{color: '#8A95A8'}}
-                                            >
-                                                {t.transaction_id}
-                                            </td>
-                                            <td
-                                                className='px-3 py-1.5'
-                                                style={{color: '#fff'}}
-                                            >
-                                                {t.merchant_name}
-                                            </td>
-                                            <td
-                                                className='px-3 py-1.5 text-right'
-                                                style={{color: '#fff'}}
-                                            >
-                                                ${Number(t.amount).toFixed(2)}
-                                            </td>
-                                            <td className='px-3 py-1.5 text-right'>
-                                                <span
-                                                    className='inline-block rounded px-1.5 py-0.5 font-bold text-white'
-                                                    style={{
-                                                        background:
-                                                            RISK_COLORS[
-                                                                t.risk_label
-                                                            ] || '#555',
-                                                        fontSize: 10,
-                                                    }}
-                                                >
-                                                    {t.fraud_score}
-                                                </span>
-                                            </td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                )}
             </div>
 
-            {/* Action bar — sticky bottom */}
             <div
-                className='shrink-0 flex items-center gap-3 px-8 py-4'
+                className='px-6 py-3 flex items-center gap-3'
                 style={{
                     background: '#121D30',
-                    borderTop: '1px solid rgba(255,255,255,0.10)',
+                    borderTop: '1px solid rgba(255,255,255,0.1)',
                 }}
             >
                 <button
-                    onClick={onEscalate}
-                    className='flex items-center gap-2 px-4 py-2 rounded text-sm font-medium transition-colors'
-                    style={{border: '1px solid #EF4444', color: '#EF4444'}}
-                >
-                    <span className='text-xs opacity-60'>[E]</span> Escalate
-                </button>
-                <button
-                    onClick={onApprove}
-                    className='flex items-center gap-2 px-4 py-2 rounded text-sm font-medium transition-colors'
-                    style={{border: '1px solid #22C55E', color: '#22C55E'}}
-                >
-                    <span className='text-xs opacity-60'>[A]</span> Approve
-                </button>
-                <button
-                    onClick={onDismiss}
-                    className='flex items-center gap-2 px-4 py-2 rounded text-sm font-medium transition-colors'
-                    style={{
-                        border: '1px solid rgba(255,255,255,0.15)',
-                        color: '#8A95A8',
-                    }}
-                >
-                    <span className='text-xs opacity-60'>[D]</span> Dismiss
-                </button>
-                <div className='flex-1' />
-                <button
                     onClick={onUndo}
-                    disabled={!hasUndo}
-                    className='text-xs transition-opacity'
+                    disabled={!canUndo}
+                    className='text-xs'
                     style={{
-                        color: hasUndo ? '#8A95A8' : 'rgba(255,255,255,0.15)',
+                        color: canUndo ? '#8A95A8' : 'rgba(255,255,255,0.2)',
                     }}
                 >
                     [Z] Undo
                 </button>
-                <span
-                    className='text-xs'
-                    style={{color: 'rgba(255,255,255,0.2)'}}
+                <div className='flex-1' />
+                <button
+                    onClick={onEscalate}
+                    className='px-4 py-2 text-sm rounded'
+                    style={{border: '1px solid #EF4444', color: '#EF4444'}}
                 >
-                    J/K navigate · ? help
-                </span>
+                    [E] Escalate
+                </button>
+                <button
+                    onClick={onApprove}
+                    className='px-4 py-2 text-sm rounded'
+                    style={{background: '#22C55E', color: '#0B1221'}}
+                >
+                    [A] Approve
+                </button>
+                <button
+                    onClick={onDismiss}
+                    className='px-4 py-2 text-sm rounded'
+                    style={{background: '#6B7280', color: '#fff'}}
+                >
+                    [D] Dismiss
+                </button>
             </div>
         </main>
     );

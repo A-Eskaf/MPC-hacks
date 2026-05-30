@@ -1,84 +1,202 @@
-"""
-detector.py — Core fraud scoring logic for Fraud Hunter.
+"""Core fraud scoring logic for Fraud Hunter.
 
-Standalone, importable, independently testable. No Flask/FastAPI concerns.
-
-Usage:
-    from detector import score_transactions
-    results = score_transactions("transactions.csv")
-
-Each result dict contains all original CSV fields plus:
-    fraud_score, risk_label, is_flagged,
-    reason_codes, human_readable_reasons, supporting_evidence
+The detector is intentionally quota-free:
+- It does not use any expected fraud rate.
+- It computes a natural cutoff from the score distribution (elbow/inflection)
+  with a hard floor.
 """
 
 from __future__ import annotations
 
-import math
-from pathlib import Path
+import os
+import re
+import sys
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-import sys
-import os
 sys.path.insert(0, os.path.dirname(__file__))
-
 import thresholds as T
 
 
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
+def reason(template: str, **values) -> str:
+    """Format a reason string and fail fast if placeholders are unfilled."""
+    result = template.format(**values)
+    if "{" in result or "}" in result:
+        raise ValueError(f"Unfilled placeholder in reason: {result}")
+    return result
+
+
+def compute_flag_cutoff(scores: list[float], floor: float = 35.0) -> float:
+    """Find natural score separation using max second derivative.
+
+    Uses only the score distribution and a hard floor.
+    """
+    arr = np.sort(np.array(scores, dtype=float))[::-1]
+    if len(arr) < 10:
+        return float(floor)
+
+    smooth = pd.Series(arr).rolling(window=5, center=True, min_periods=1).mean().to_numpy()
+    d1 = np.gradient(smooth)
+    d2 = np.gradient(d1)
+
+    idx = int(np.argmax(np.abs(d2)))
+    elbow = float(smooth[idx])
+
+    if np.std(arr) < 1.5:
+        return float(floor)
+    return float(max(floor, elbow))
+
+
+def aggregate_score(family_scores: dict[str, tuple[int, list[str], list[str]]], thresholds: dict) -> tuple[int, list[str], list[str], list[dict[str, Any]]]:
+    """Aggregate family scores with per-family caps to avoid double-counting."""
+    total = 0
+    reason_codes: list[str] = []
+    reasons: list[str] = []
+    breakdown: list[dict[str, Any]] = []
+
+    for family, (raw, family_codes, family_reasons) in family_scores.items():
+        cap_key = f"cap_{family}_family"
+        cap = int(thresholds.get(cap_key, raw))
+        capped = min(int(raw), cap)
+        total += capped
+        reason_codes.extend(family_codes)
+        reasons.extend(family_reasons)
+        if capped > 0:
+            breakdown.append({"family": family.upper(), "score": capped, "raw": int(raw), "cap": cap})
+
+    return min(100, total), reason_codes, reasons, breakdown
+
 
 def score_transactions(csv_path: str, flag_threshold: int | None = None) -> list[dict]:
-    """
-    Load csv_path, score every transaction, return list of enriched dicts.
-
-    Parameters
-    ----------
-    csv_path : str | Path
-        Path to transactions.csv
-    flag_threshold : int, optional
-        Override T.DEFAULT_FLAG_THRESHOLD (used by UI sensitivity slider).
-    """
-    threshold = flag_threshold if flag_threshold is not None else T.DEFAULT_FLAG_THRESHOLD
-
+    """Score transactions and return enriched rows sorted by score desc."""
     df = _load_and_parse(csv_path)
+    thresholds = dict(T.THRESHOLDS)
 
-    # Build baselines from full dataset (no look-ahead within same batch)
-    card_baselines   = _build_card_baselines(df)
-    device_baselines = _build_device_baselines(df)
-    ip_baselines     = _build_ip_baselines(df)
-    merch_baselines  = _build_merchant_baselines(df)
-    cat_baselines    = _build_category_baselines(df)
+    global_median = float(df["amount"].median()) if len(df) else 0.0
+    global_mad = float(_mad(df["amount"])) if len(df) else 1.0
 
-    # Per-card sorted transaction lists for velocity (needed per row)
-    card_times = (
-        df.sort_values("timestamp")
-          .groupby("card_id")["timestamp"]
-          .apply(list)
-          .to_dict()
-    )
-    card_txn_rows = (
-        df.sort_values("timestamp")
-          .groupby("card_id")
-          .apply(lambda g: g.to_dict(orient="records"))
-          .to_dict()
-    )
+    structural = _build_structural_maps(df)
+    category_stats = _build_category_stats(df, thresholds)
 
-    scored = _score_all(
-        df, card_baselines, device_baselines, ip_baselines,
-        merch_baselines, cat_baselines, card_times, card_txn_rows
-    )
+    # Histories for strict past-only scoring.
+    card_history: dict[str, list[dict]] = {}
+    merchant_history: dict[str, list[dict]] = {}
+    timeline_history: list[dict] = []
 
-    return _rank_and_flag(scored, threshold)
+    scored_rows: list[dict] = []
 
+    for _, row in df.iterrows():
+        rec = row.to_dict()
+        tx_id = str(rec["transaction_id"])
+        ts = rec["timestamp"]
+        card_id = str(rec["card_id"])
+        merchant = str(rec["merchant_name"])
+        category = str(rec["merchant_category"])
+        channel = str(rec["channel"])
+        amount = float(rec["amount"])
+        merchant_country = rec.get("merchant_country")
+        card_country = rec.get("cardholder_country")
+        device_id = rec.get("device_id")
+        ip_address = rec.get("ip_address")
 
-# ---------------------------------------------------------------------------
-# Loading
-# ---------------------------------------------------------------------------
+        prior_card = card_history.get(card_id, [])
+        prior_merchant = merchant_history.get(merchant, [])
+
+        fam_amount = _family_amount(
+            amount=amount,
+            category=category,
+            prior_card=prior_card,
+            category_stats=category_stats,
+            thresholds=thresholds,
+            global_median=global_median,
+            global_mad=global_mad,
+        )
+
+        fam_device_ip = _family_device_ip(
+            tx=rec,
+            structural=structural,
+            thresholds=thresholds,
+        )
+
+        fam_velocity = _family_velocity(
+            ts=ts,
+            prior_card=prior_card,
+            thresholds=thresholds,
+        )
+
+        fam_geo = _family_geo(
+            merchant_country=merchant_country,
+            card_country=card_country,
+            prior_card=prior_card,
+            thresholds=thresholds,
+        )
+
+        fam_merchant = _family_merchant_burst(
+            ts=ts,
+            card_id=card_id,
+            merchant=merchant,
+            prior_merchant=prior_merchant,
+            thresholds=thresholds,
+        )
+
+        fam_sequence = _family_sequence(
+            tx=rec,
+            prior_card=prior_card,
+            prior_timeline=timeline_history,
+            geo_codes=fam_geo[1],
+            velocity_evidence=fam_velocity[3],
+            thresholds=thresholds,
+        )
+
+        family_scores = {
+            "amount": (fam_amount[0], fam_amount[1], fam_amount[2]),
+            "device_ip": (fam_device_ip[0], fam_device_ip[1], fam_device_ip[2]),
+            "velocity": (fam_velocity[0], fam_velocity[1], fam_velocity[2]),
+            "geo": (fam_geo[0], fam_geo[1], fam_geo[2]),
+            "merchant": (fam_merchant[0], fam_merchant[1], fam_merchant[2]),
+            "sequence": (fam_sequence[0], fam_sequence[1], fam_sequence[2]),
+        }
+
+        fraud_score, reason_codes, human_reasons, breakdown = aggregate_score(family_scores, thresholds)
+
+        evidence: dict[str, Any] = {}
+        for fam in (fam_amount, fam_device_ip, fam_velocity, fam_geo, fam_merchant, fam_sequence):
+            evidence.update(fam[3])
+
+        out = dict(rec)
+        out["fraud_score"] = int(fraud_score)
+        out["reason_codes"] = reason_codes
+        out["human_readable_reasons"] = human_reasons
+        out["supporting_evidence"] = evidence
+        out["signal_breakdown"] = breakdown
+        out["risk_label"] = _risk_label(int(fraud_score))
+        out["timestamp"] = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+        out["_ts"] = ts
+
+        scored_rows.append(out)
+
+        # Update histories strictly after scoring current transaction.
+        card_history.setdefault(card_id, []).append(rec)
+        merchant_history.setdefault(merchant, []).append(rec)
+        timeline_history.append(rec)
+
+    scores = [r["fraud_score"] for r in scored_rows]
+    floor = float(thresholds.get("flag_floor", 35))
+    cutoff = float(flag_threshold) if flag_threshold is not None else compute_flag_cutoff(scores, floor=floor)
+
+    for r in scored_rows:
+        r["flag_cutoff"] = int(round(cutoff))
+        r["is_flagged"] = bool(r["fraud_score"] >= cutoff)
+
+    _attach_context_views(scored_rows)
+
+    for r in scored_rows:
+        r.pop("_ts", None)
+
+    return sorted(scored_rows, key=lambda x: x["fraud_score"], reverse=True)
+
 
 def _load_and_parse(csv_path: str) -> pd.DataFrame:
     df = pd.read_csv(csv_path, parse_dates=["timestamp"])
@@ -86,636 +204,576 @@ def _load_and_parse(csv_path: str) -> pd.DataFrame:
     for col in ["device_id", "ip_address"]:
         df[col] = df[col].replace("", np.nan)
     df = df.sort_values("timestamp").reset_index(drop=True)
+
+    online = df["channel"] == "online"
+    # Disable device/IP scoring for rows that violate channel-specific missingness.
+    df["allow_device_signal"] = ~((online & df["device_id"].isna()) | (~online & df["device_id"].notna()))
+    df["allow_ip_signal"] = ~((online & df["ip_address"].isna()) | (~online & df["ip_address"].notna()))
     return df
 
 
-# ---------------------------------------------------------------------------
-# Baseline builders
-# ---------------------------------------------------------------------------
+def _build_structural_maps(df: pd.DataFrame) -> dict[str, Any]:
+    online = df[df["channel"] == "online"].copy()
+    online = online[online["allow_device_signal"] | online["allow_ip_signal"]]
 
-def _build_card_baselines(df: pd.DataFrame) -> dict:
-    """Per-card stats computed over the FULL dataset for cross-card context.
-    For within-row scoring we'll use rolling history, but these give card
-    summaries like device count, ip count, country set, channel set, etc.
-    """
-    baselines = {}
-    global_amount_median = float(df["amount"].median())
-    global_amount_mad = float(_mad(df["amount"]))
+    device_cards: dict[str, set[str]] = {}
+    ip_cards: dict[str, set[str]] = {}
+    ip_devices: dict[str, set[str]] = {}
 
-    for card_id, grp in df.groupby("card_id"):
-        amounts = grp["amount"].dropna().tolist()
-        med = float(np.median(amounts)) if amounts else global_amount_median
-        mad = float(_mad(pd.Series(amounts))) if len(amounts) >= T.CARD_MIN_TXN_FOR_BASELINE else global_amount_mad
+    for _, row in online.iterrows():
+        card = str(row["card_id"])
+        dev = row.get("device_id")
+        ip = row.get("ip_address")
 
-        baselines[card_id] = {
-            "txn_count":       len(grp),
-            "median":          med,
-            "mad":             mad,
-            "mean":            float(np.mean(amounts)) if amounts else 0.0,
-            "countries":       set(grp["merchant_country"].dropna().unique()),
-            "ch_country":      set(grp["cardholder_country"].dropna().unique()),
-            "categories":      set(grp["merchant_category"].dropna().unique()),
-            "channels":        set(grp["channel"].dropna().unique()),
-            "devices":         set(grp["device_id"].dropna().unique()),
-            "ips":             set(grp["ip_address"].dropna().unique()),
-            "global_median":   global_amount_median,
-            "global_mad":      global_amount_mad,
-        }
-    return baselines
+        if pd.notna(dev):
+            dev = str(dev)
+            device_cards.setdefault(dev, set()).add(card)
+        if pd.notna(ip):
+            ip = str(ip)
+            ip_cards.setdefault(ip, set()).add(card)
+            if pd.notna(dev):
+                ip_devices.setdefault(ip, set()).add(str(dev))
+
+    return {
+        "device_cards": device_cards,
+        "ip_cards": ip_cards,
+        "ip_devices": ip_devices,
+    }
 
 
-def _build_device_baselines(df: pd.DataFrame) -> dict:
-    """device_id → set of card_ids that ever used it."""
-    online = df[df["channel"] == "online"]
-    result = {}
-    for dev, grp in online.groupby("device_id"):
-        result[str(dev)] = {
-            "cards": set(grp["card_id"].unique()),
-            "card_count": int(grp["card_id"].nunique()),
-        }
-    return result
-
-
-def _build_ip_baselines(df: pd.DataFrame) -> dict:
-    """ip_address → set of card_ids that ever used it."""
-    online = df[df["channel"] == "online"]
-    result = {}
-    for ip, grp in online.groupby("ip_address"):
-        result[str(ip)] = {
-            "cards": set(grp["card_id"].unique()),
-            "card_count": int(grp["card_id"].nunique()),
-        }
-    return result
-
-
-def _build_merchant_baselines(df: pd.DataFrame) -> dict:
-    """merchant_name → burst stats."""
-    result = {}
-    for merch, grp in df.groupby("merchant_name"):
-        result[merch] = {
-            "txn_count":    len(grp),
-            "unique_cards": int(grp["card_id"].nunique()),
-        }
-    return result
-
-
-def _build_category_baselines(df: pd.DataFrame) -> dict:
-    """merchant_category → amount percentiles."""
-    result = {}
+def _build_category_stats(df: pd.DataFrame, thresholds: dict[str, Any]) -> dict[str, dict[str, float]]:
+    p_high = float(thresholds.get("category_amount_high_pct", 0.92))
+    out: dict[str, dict[str, float]] = {}
     for cat, grp in df.groupby("merchant_category"):
         amounts = grp["amount"].dropna()
         if len(amounts) == 0:
-            result[cat] = {"median": 0, "p88": 0, "p95": 0}
+            out[str(cat)] = {"median": 0.0, "p90": 0.0, "p_high": 0.0}
             continue
-        result[cat] = {
+        out[str(cat)] = {
             "median": float(amounts.median()),
-            "p88":    float(amounts.quantile(T.CATEGORY_AMOUNT_PERCENTILE_HIGH)),
-            "p95":    float(amounts.quantile(T.CATEGORY_AMOUNT_PERCENTILE_VERY_HIGH)),
-            "p90":    float(amounts.quantile(0.90)),
+            "p90": float(amounts.quantile(0.90)),
+            "p_high": float(amounts.quantile(p_high)),
         }
-    return result
+    return out
 
 
-# ---------------------------------------------------------------------------
-# Score all transactions
-# ---------------------------------------------------------------------------
-
-def _score_all(
-    df: pd.DataFrame,
-    card_baselines: dict,
-    device_baselines: dict,
-    ip_baselines: dict,
-    merch_baselines: dict,
-    cat_baselines: dict,
-    card_times: dict,
-    card_txn_rows: dict,
-) -> list[dict]:
-    """Score every row in df, using only history prior to that row's timestamp."""
-
-    # Pre-compute rolling merchant-burst lookup:
-    # For each merchant and each timestamp, we need unique cards in 24h window
-    # ending at that timestamp.  We build a sorted list and use two-pointer.
-    merch_burst_lookup = _precompute_merchant_burst(df)
-
-    results = []
-    # We iterate rows in timestamp order (df is already sorted).
-    # For per-card velocity and history-before-now, we maintain running indices.
-    card_seen: dict[str, list[dict]] = {}   # card_id → list of prior rows
-
-    for _, row in df.iterrows():
-        row_dict = row.to_dict()
-        card_id   = row_dict["card_id"]
-        ts        = row_dict["timestamp"]
-        amount    = float(row_dict["amount"])
-        device    = str(row_dict["device_id"]) if pd.notna(row_dict.get("device_id")) else None
-        ip_addr   = str(row_dict["ip_address"]) if pd.notna(row_dict.get("ip_address")) else None
-        channel   = row_dict["channel"]
-        mc        = row_dict["merchant_country"]
-        ch_c      = row_dict["cardholder_country"]
-        merch     = row_dict["merchant_name"]
-        category  = row_dict["merchant_category"]
-        tx_id     = row_dict["transaction_id"]
-
-        prior = card_seen.get(card_id, [])
-
-        # ----------------------------------------------------------------
-        # Family A — Per-card amount anomaly
-        # ----------------------------------------------------------------
-        fam_a_score, fam_a_reasons, fam_a_evidence = _family_a(
-            amount, prior, card_baselines[card_id], cat_baselines.get(category, {}), category
-        )
-
-        # ----------------------------------------------------------------
-        # Family B — Cross-card device / IP reuse
-        # ----------------------------------------------------------------
-        fam_b_score, fam_b_reasons, fam_b_evidence = _family_b(
-            device, ip_addr, device_baselines, ip_baselines
-        )
-
-        # ----------------------------------------------------------------
-        # Family C — Card velocity burst
-        # ----------------------------------------------------------------
-        fam_c_score, fam_c_reasons, fam_c_evidence = _family_c(
-            prior, ts, device, device_baselines
-        )
-
-        # ----------------------------------------------------------------
-        # Family D — Geographic anomaly
-        # ----------------------------------------------------------------
-        fam_d_score, fam_d_reasons, fam_d_evidence = _family_d(
-            mc, ch_c, prior
-        )
-
-        # ----------------------------------------------------------------
-        # Family E — Channel / device novelty
-        # ----------------------------------------------------------------
-        fam_e_score, fam_e_reasons, fam_e_evidence = _family_e(
-            channel, device, amount, prior
-        )
-
-        # ----------------------------------------------------------------
-        # Family F — Merchant category novelty
-        # ----------------------------------------------------------------
-        fam_f_score, fam_f_reasons, fam_f_evidence = _family_f(
-            category, prior
-        )
-
-        # ----------------------------------------------------------------
-        # Family G — Merchant burst
-        # ----------------------------------------------------------------
-        fam_g_score, fam_g_reasons, fam_g_evidence = _family_g(
-            merch, ts, merch_burst_lookup
-        )
-
-        # ----------------------------------------------------------------
-        # Cap each family contribution
-        # ----------------------------------------------------------------
-        fam_a_score = min(fam_a_score, T.CAP_AMOUNT_FAMILY)
-        fam_b_score = min(fam_b_score, T.CAP_DEVICE_IP_FAMILY)
-        fam_c_score = min(fam_c_score, T.CAP_VELOCITY_FAMILY)
-        fam_d_score = min(fam_d_score, T.CAP_GEO_FAMILY)
-        fam_e_score = min(fam_e_score, T.CAP_CHANNEL_FAMILY)
-        fam_f_score = min(fam_f_score, T.CAP_CATEGORY_FAMILY)
-        fam_g_score = min(fam_g_score, T.CAP_MERCHANT_FAMILY)
-
-        # Protect: if HIGH_AMOUNT_NORMAL_CATEGORIES fires ALONE, reduce A.
-        # "Alone" = all other families score 0.
-        other_signals_total = (fam_b_score + fam_c_score + fam_d_score +
-                               fam_e_score + fam_f_score + fam_g_score)
-        if category in T.HIGH_AMOUNT_NORMAL_CATEGORIES and other_signals_total == 0:
-            fam_a_score = min(fam_a_score, 10)
-
-        raw_score = (fam_a_score + fam_b_score + fam_c_score +
-                     fam_d_score + fam_e_score + fam_f_score + fam_g_score)
-        fraud_score = min(100, raw_score)
-
-        # Collect reasons
-        all_reason_codes = (
-            fam_a_reasons[0] + fam_b_reasons[0] + fam_c_reasons[0] +
-            fam_d_reasons[0] + fam_e_reasons[0] + fam_f_reasons[0] +
-            fam_g_reasons[0]
-        )
-        all_human_reasons = (
-            fam_a_reasons[1] + fam_b_reasons[1] + fam_c_reasons[1] +
-            fam_d_reasons[1] + fam_e_reasons[1] + fam_f_reasons[1] +
-            fam_g_reasons[1]
-        )
-        all_evidence = {}
-        all_evidence.update(fam_a_evidence)
-        all_evidence.update(fam_b_evidence)
-        all_evidence.update(fam_c_evidence)
-        all_evidence.update(fam_d_evidence)
-        all_evidence.update(fam_e_evidence)
-        all_evidence.update(fam_f_evidence)
-        all_evidence.update(fam_g_evidence)
-
-        # Build signal breakdown for UI
-        signal_breakdown = []
-        if fam_a_score > 0:
-            signal_breakdown.append({"family": "AMOUNT_ANOMALY", "score": fam_a_score})
-        if fam_b_score > 0:
-            signal_breakdown.append({"family": "DEVICE_IP_REUSE", "score": fam_b_score})
-        if fam_c_score > 0:
-            signal_breakdown.append({"family": "VELOCITY_BURST", "score": fam_c_score})
-        if fam_d_score > 0:
-            signal_breakdown.append({"family": "GEO_ANOMALY", "score": fam_d_score})
-        if fam_e_score > 0:
-            signal_breakdown.append({"family": "CHANNEL_NOVELTY", "score": fam_e_score})
-        if fam_f_score > 0:
-            signal_breakdown.append({"family": "CATEGORY_NOVELTY", "score": fam_f_score})
-        if fam_g_score > 0:
-            signal_breakdown.append({"family": "MERCHANT_BURST", "score": fam_g_score})
-
-        result_row = dict(row_dict)
-        result_row["fraud_score"]            = fraud_score
-        result_row["risk_label"]             = _risk_label(fraud_score)
-        result_row["is_flagged"]             = fraud_score >= T.DEFAULT_FLAG_THRESHOLD
-        result_row["reason_codes"]           = all_reason_codes
-        result_row["human_readable_reasons"] = all_human_reasons
-        result_row["supporting_evidence"]    = all_evidence
-        result_row["signal_breakdown"]       = signal_breakdown
-
-        # Convert timestamps to strings for JSON serialisation
-        if hasattr(result_row.get("timestamp"), "isoformat"):
-            result_row["timestamp"] = result_row["timestamp"].isoformat()
-
-        results.append(result_row)
-
-        # Add current row to per-card history
-        card_seen.setdefault(card_id, []).append(row_dict)
-
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Family implementations
-# ---------------------------------------------------------------------------
-
-def _family_a(amount, prior, card_bl, cat_bl, category):
-    """Per-card amount anomaly. Returns (score, (codes, humans), evidence)."""
+def _family_amount(
+    amount: float,
+    category: str,
+    prior_card: list[dict],
+    category_stats: dict[str, dict[str, float]],
+    thresholds: dict[str, Any],
+    global_median: float,
+    global_mad: float,
+) -> tuple[int, list[str], list[str], dict[str, Any]]:
     score = 0
     codes: list[str] = []
-    humans: list[str] = []
-    evidence: dict = {}
+    reasons: list[str] = []
+    evidence: dict[str, Any] = {}
 
-    card_median  = card_bl["median"]
-    card_mad     = card_bl["mad"]
-    global_med   = card_bl["global_median"]
-    global_mad   = card_bl["global_mad"]
-    txn_count    = len(prior)
+    min_hist = int(thresholds.get("card_min_history", 3))
+    prior_amounts = [float(r["amount"]) for r in prior_card]
 
-    # Use card-level baseline if enough history, else global
-    if txn_count >= T.CARD_MIN_TXN_FOR_BASELINE and card_mad > 0:
-        use_median = card_median
-        use_mad    = card_mad
-        use_label  = f"this card's median (${card_median:.0f})"
-        evidence["card_median_amount"] = round(card_median, 2)
+    if len(prior_amounts) >= min_hist:
+        med = float(np.median(prior_amounts))
+        mad = float(_mad(pd.Series(prior_amounts)))
+        baseline_name = "card"
     else:
-        use_median = global_med
-        use_mad    = global_mad if global_mad > 0 else 1.0
-        use_label  = f"global dataset median (${global_med:.0f})"
-        evidence["card_median_amount"] = None
+        med = global_median
+        mad = global_mad
+        baseline_name = "global"
 
-    robust_z = abs(amount - use_median) / (1.4826 * use_mad) if use_mad > 0 else 0
-    multiple = amount / use_median if use_median > 0 else 0
-    evidence["card_amount_robust_z"] = round(robust_z, 2)
-    evidence["card_amount_multiple"] = round(multiple, 2)
+    mad = max(0.01, mad)
+    robust_z = abs(amount - med) / (1.4826 * mad)
+    multiple = amount / med if med > 0 else 0.0
 
-    if robust_z >= T.CARD_AMOUNT_ZSCORE_HIGH:
-        score += T.SCORE_AMOUNT_ZSCORE_HIGH
+    evidence["card_median_amount"] = round(med, 2)
+    evidence["card_amount_robust_z"] = round(float(robust_z), 2)
+    evidence["card_amount_multiple"] = round(float(multiple), 2)
+
+    if robust_z >= float(thresholds.get("card_amount_zscore_high", 3.5)):
+        score += int(thresholds.get("score_amount_high", 22))
         codes.append("AMOUNT_ANOMALY_HIGH")
-        humans.append(
-            f"Amount ${amount:.2f} is {multiple:.1f}× {use_label} "
-            f"(robust z-score {robust_z:.1f})."
+        reasons.append(
+            reason(
+                "Amount ${amount:.2f} is {multiple:.1f}x the {baseline} median (${median:.2f}); robust z={z:.2f}.",
+                amount=amount,
+                multiple=multiple,
+                baseline=baseline_name,
+                median=med,
+                z=robust_z,
+            )
         )
-    elif robust_z >= T.CARD_AMOUNT_ZSCORE_SUSPICIOUS:
-        score += T.SCORE_AMOUNT_ZSCORE_SUSPICIOUS
+    elif robust_z >= float(thresholds.get("card_amount_zscore_suspicious", 2.5)):
+        score += int(thresholds.get("score_amount_suspicious", 12))
         codes.append("AMOUNT_ANOMALY")
-        humans.append(
-            f"Amount ${amount:.2f} is {multiple:.1f}× {use_label} "
-            f"(robust z-score {robust_z:.1f})."
+        reasons.append(
+            reason(
+                "Amount ${amount:.2f} is {multiple:.1f}x the {baseline} median (${median:.2f}); robust z={z:.2f}.",
+                amount=amount,
+                multiple=multiple,
+                baseline=baseline_name,
+                median=med,
+                z=robust_z,
+            )
         )
 
-    # Category comparison
-    if cat_bl:
-        cat_p88 = cat_bl.get("p88", 0)
-        cat_p95 = cat_bl.get("p95", 0)
-        cat_med = cat_bl.get("median", 0)
-        evidence["category_median_amount"] = round(cat_med, 2) if cat_med else None
-        evidence["category_p95_amount"] = round(cat_p95, 2) if cat_p95 else None
+    cstats = category_stats.get(category, {})
+    p_high = float(cstats.get("p_high", 0.0))
+    evidence["category_median_amount"] = round(float(cstats.get("median", 0.0)), 2)
+    evidence["category_p_high_amount"] = round(p_high, 2)
 
-        if amount > cat_p95 and cat_p95 > 0:
-            score += T.SCORE_AMOUNT_CAT_VERY_HIGH
-            codes.append("AMOUNT_ABOVE_CAT_P95")
-            humans.append(
-                f"Amount ${amount:.2f} exceeds the 95th percentile "
-                f"for {category} (${cat_p95:.0f})."
+    if p_high > 0 and amount >= p_high:
+        score += int(thresholds.get("score_amount_cat_high", 6))
+        codes.append("AMOUNT_ABOVE_CATEGORY_HIGH")
+        reasons.append(
+            reason(
+                "Amount ${amount:.2f} exceeds category high threshold ${threshold:.2f} for {category}.",
+                amount=amount,
+                threshold=p_high,
+                category=category,
             )
-        elif amount > cat_p88 and cat_p88 > 0:
-            score += T.SCORE_AMOUNT_CAT_HIGH
-            codes.append("AMOUNT_ABOVE_CAT_P88")
-            humans.append(
-                f"Amount ${amount:.2f} exceeds the 88th percentile "
-                f"for {category} (${cat_p88:.0f})."
-            )
+        )
 
-    return score, (codes, humans), evidence
+    return score, codes, reasons, evidence
 
 
-def _family_b(device, ip_addr, device_baselines, ip_baselines):
-    """Cross-card device / IP reuse."""
+def _family_device_ip(
+    tx: dict[str, Any],
+    structural: dict[str, Any],
+    thresholds: dict[str, Any],
+) -> tuple[int, list[str], list[str], dict[str, Any]]:
     score = 0
     codes: list[str] = []
-    humans: list[str] = []
-    evidence: dict = {}
+    reasons: list[str] = []
+    evidence: dict[str, Any] = {}
 
-    device_score = 0
-    ip_score     = 0
+    if tx.get("channel") != "online":
+        return score, codes, reasons, evidence
 
-    if device and device in device_baselines:
-        db = device_baselines[device]
-        n  = db["card_count"]
-        evidence["device_card_count"] = n
-        if n >= T.DEVICE_UNIQUE_CARDS_HIGH:
-            device_score = T.SCORE_DEVICE_HIGH
+    device = tx.get("device_id")
+    ip = tx.get("ip_address")
+
+    if not bool(tx.get("allow_device_signal", True)):
+        evidence["device_signal_disabled"] = True
+    if not bool(tx.get("allow_ip_signal", True)):
+        evidence["ip_signal_disabled"] = True
+
+    device_cards = structural["device_cards"]
+    ip_cards = structural["ip_cards"]
+    ip_devices = structural["ip_devices"]
+
+    if pd.notna(device) and bool(tx.get("allow_device_signal", True)):
+        device = str(device)
+        n_cards = len(device_cards.get(device, set()))
+        evidence["device_card_count"] = n_cards
+        if n_cards >= int(thresholds.get("device_high_cards", 5)):
+            score += int(thresholds.get("score_device_high", 18))
             codes.append("DEVICE_REUSE_HIGH")
-            humans.append(
-                f"Device {device} has been used by {n} different cards — "
-                f"strongly suggests shared fraud infrastructure."
+            reasons.append(
+                reason(
+                    "Device {device} is linked to {cards:d} unique cards (high threshold {threshold:d}).",
+                    device=device,
+                    cards=n_cards,
+                    threshold=int(thresholds.get("device_high_cards", 5)),
+                )
             )
-        elif n >= T.DEVICE_UNIQUE_CARDS_REVIEW:
-            device_score = T.SCORE_DEVICE_REVIEW
+        elif n_cards >= int(thresholds.get("device_suspicious_cards", 3)):
+            score += int(thresholds.get("score_device_suspicious", 10))
             codes.append("DEVICE_REUSE")
-            humans.append(
-                f"Device {device} has been used by {n} different cards."
+            reasons.append(
+                reason(
+                    "Device {device} is linked to {cards:d} unique cards (suspicious threshold {threshold:d}).",
+                    device=device,
+                    cards=n_cards,
+                    threshold=int(thresholds.get("device_suspicious_cards", 3)),
+                )
             )
 
-    if ip_addr and ip_addr in ip_baselines:
-        ib = ip_baselines[ip_addr]
-        n  = ib["card_count"]
-        evidence["ip_card_count"] = n
-        if n >= T.IP_UNIQUE_CARDS_HIGH:
-            ip_score = T.SCORE_IP_HIGH
-            codes.append("IP_REUSE_HIGH")
-            humans.append(
-                f"IP address {ip_addr} has been used by {n} different cards."
+    if pd.notna(ip) and bool(tx.get("allow_ip_signal", True)):
+        ip = str(ip)
+        n_cards = len(ip_cards.get(ip, set()))
+        n_devices = len(ip_devices.get(ip, set()))
+        evidence["ip_card_count"] = n_cards
+        evidence["ip_unique_devices"] = n_devices
+
+        high_ip = (
+            n_cards >= int(thresholds.get("ip_high_cards", 5))
+            and n_devices <= int(thresholds.get("ip_low_device_ratio", 2))
+        )
+        if high_ip:
+            score += int(thresholds.get("score_ip_high", 12))
+            codes.append("IP_REUSE_HIGH_LOW_DEVICE_DIVERSITY")
+            reasons.append(
+                reason(
+                    "IP {ip} is linked to {cards:d} cards and only {devices:d} devices.",
+                    ip=ip,
+                    cards=n_cards,
+                    devices=n_devices,
+                )
             )
-        elif n >= T.IP_UNIQUE_CARDS_REVIEW:
-            ip_score = T.SCORE_IP_REVIEW
+        elif n_cards >= int(thresholds.get("ip_suspicious_cards", 3)):
+            score += int(thresholds.get("score_ip_suspicious", 6))
             codes.append("IP_REUSE")
-            humans.append(
-                f"IP address {ip_addr} has been used by {n} different cards."
+            reasons.append(
+                reason(
+                    "IP {ip} is linked to {cards:d} cards across {devices:d} devices.",
+                    ip=ip,
+                    cards=n_cards,
+                    devices=n_devices,
+                )
             )
 
-    # Reduce IP contribution if device already fired HIGH (same cluster)
-    if device_score >= T.SCORE_DEVICE_HIGH and ip_score > 0:
-        ip_score = int(ip_score * T.DEVICE_IP_OVERLAP_DISCOUNT)
-
-    score = device_score + ip_score
-    return score, (codes, humans), evidence
+    return score, codes, reasons, evidence
 
 
-def _family_c(prior, ts, device, device_baselines):
-    """Card velocity burst — rolling 1h window ending at ts."""
+def _family_velocity(ts, prior_card: list[dict], thresholds: dict[str, Any]) -> tuple[int, list[str], list[str], dict[str, Any]]:
     score = 0
     codes: list[str] = []
-    humans: list[str] = []
-    evidence: dict = {}
+    reasons: list[str] = []
 
-    # Count prior txns from this card in the past 60 minutes
     cutoff = ts - pd.Timedelta(hours=1)
-    recent_card = [r for r in prior if r["timestamp"] >= cutoff]
-    count_1h = len(recent_card)
-    evidence["card_txn_count_1h"] = count_1h
+    count_1h = sum(1 for r in prior_card if r["timestamp"] >= cutoff)
 
-    if count_1h >= T.CARD_TXN_COUNT_1H_HIGH:
-        score += T.SCORE_CARD_VEL_HIGH
-        codes.append("VELOCITY_HIGH")
-        humans.append(
-            f"This card made {count_1h} transactions in the past 60 minutes "
-            f"(threshold for high-risk: {T.CARD_TXN_COUNT_1H_HIGH})."
+    evidence = {"card_txn_count_1h": int(count_1h)}
+
+    if count_1h >= int(thresholds.get("card_velocity_1h_high", 5)):
+        score += int(thresholds.get("score_velocity_high", 20))
+        codes.append("CARD_VELOCITY_HIGH")
+        reasons.append(
+            reason(
+                "Card made {count:d} transactions in 1h (high threshold {threshold:d}).",
+                count=int(count_1h),
+                threshold=int(thresholds.get("card_velocity_1h_high", 5)),
+            )
         )
-    elif count_1h >= T.CARD_TXN_COUNT_1H_SUSPICIOUS:
-        score += T.SCORE_CARD_VEL_SUSPICIOUS
-        codes.append("VELOCITY_SUSPICIOUS")
-        humans.append(
-            f"This card made {count_1h} transactions in the past 60 minutes."
+    elif count_1h >= int(thresholds.get("card_velocity_1h_suspicious", 3)):
+        score += int(thresholds.get("score_velocity_suspicious", 12))
+        codes.append("CARD_VELOCITY")
+        reasons.append(
+            reason(
+                "Card made {count:d} transactions in 1h (suspicious threshold {threshold:d}).",
+                count=int(count_1h),
+                threshold=int(thresholds.get("card_velocity_1h_suspicious", 3)),
+            )
         )
 
-    # Device velocity (online only)
-    if device and device in device_baselines:
-        # We can't do rolling per-device without passing all rows, so we
-        # use a conservative proxy: device_card_count already captures
-        # cross-card usage; skip additional device velocity to avoid double.
-        pass
-
-    return score, (codes, humans), evidence
+    return score, codes, reasons, evidence
 
 
-def _family_d(mc, ch_country, prior):
-    """Geographic anomaly — new merchant country for this card."""
+def _family_geo(
+    merchant_country: str | None,
+    card_country: str | None,
+    prior_card: list[dict],
+    thresholds: dict[str, Any],
+) -> tuple[int, list[str], list[str], dict[str, Any]]:
     score = 0
     codes: list[str] = []
-    humans: list[str] = []
-    evidence: dict = {}
+    reasons: list[str] = []
 
-    prior_mc_countries = {r["merchant_country"] for r in prior
-                          if pd.notna(r.get("merchant_country"))}
-    prior_ch_countries = {r["cardholder_country"] for r in prior
-                          if pd.notna(r.get("cardholder_country"))}
+    prior_countries = {
+        r["merchant_country"]
+        for r in prior_card
+        if pd.notna(r.get("merchant_country"))
+    }
+    evidence = {"card_merchant_country_history": sorted(prior_countries)}
 
-    evidence["card_merchant_country_history"] = sorted(prior_mc_countries)
-    evidence["card_ch_country"] = ch_country
-
-    new_mc_country = mc not in prior_mc_countries if mc else False
-
-    if new_mc_country and len(prior) >= T.CARD_MIN_TXN_FOR_BASELINE:
-        score += T.SCORE_GEO_NEW_COUNTRY
+    min_hist = int(thresholds.get("card_min_history", 3))
+    if (
+        merchant_country
+        and len(prior_card) >= min_hist
+        and merchant_country not in prior_countries
+    ):
+        score += int(thresholds.get("score_geo_new_country", 12))
         codes.append("NEW_MERCHANT_COUNTRY")
-        history_str = ", ".join(sorted(prior_mc_countries)) if prior_mc_countries else "none"
-        humans.append(
-            f"First transaction in merchant country {mc} for this card — "
-            f"previously only: {history_str}."
+        reasons.append(
+            reason(
+                "Merchant country {country} is new for this card; prior countries={count:d}.",
+                country=merchant_country,
+                count=len(prior_countries),
+            )
         )
 
-    if mc and ch_country and mc != ch_country:
-        score += T.SCORE_GEO_CARDHOLDER_MISMATCH
-        codes.append("CROSS_COUNTRY")
-        # Only add human reason if new country (otherwise too noisy — 48/50 cards)
-        if new_mc_country:
-            humans.append(
-                f"Cardholder country {ch_country} differs from merchant country {mc}."
+    if merchant_country and card_country and merchant_country != card_country:
+        score += int(thresholds.get("score_geo_country_mismatch", 4))
+        codes.append("CARD_COUNTRY_MISMATCH")
+        reasons.append(
+            reason(
+                "Cardholder country {card_country} differs from merchant country {merchant_country}.",
+                card_country=card_country,
+                merchant_country=merchant_country,
             )
-
-    return score, (codes, humans), evidence
-
-
-def _family_e(channel, device, amount, prior):
-    """Channel / device novelty."""
-    score = 0
-    codes: list[str] = []
-    humans: list[str] = []
-    evidence: dict = {}
-
-    prior_channels = {r["channel"] for r in prior}
-    prior_devices  = {str(r["device_id"]) for r in prior
-                      if pd.notna(r.get("device_id"))}
-
-    new_channel = channel not in prior_channels if channel else False
-    new_device  = (device is not None and device not in prior_devices)
-
-    evidence["prior_channels"] = sorted(prior_channels)
-    evidence["prior_devices_count"] = len(prior_devices)
-    evidence["new_device_for_card"] = new_device
-
-    if new_channel and len(prior) >= T.CARD_MIN_TXN_FOR_BASELINE:
-        score += T.SCORE_NEW_CHANNEL
-        codes.append("NEW_CHANNEL")
-        humans.append(
-            f"First time this card used channel '{channel}'. "
-            f"Previously: {', '.join(sorted(prior_channels))}."
         )
 
-    if new_device and len(prior) >= T.CARD_MIN_TXN_FOR_BASELINE:
-        dev_score = T.SCORE_NEW_DEVICE
-        if amount >= T.NEW_DEVICE_HIGH_AMOUNT_THRESHOLD and channel == "online":
-            dev_score += T.SCORE_NEW_DEVICE_HIGH_AMOUNT_BONUS
-            codes.append("NEW_DEVICE_HIGH_AMOUNT")
-            humans.append(
-                f"New device {device} (first time seen for this card) used "
-                f"online for high-value purchase of ${amount:.2f}."
-            )
-        else:
-            codes.append("NEW_DEVICE")
-            humans.append(
-                f"New device {device} first seen for this card."
-            )
-        score += dev_score
-
-    return score, (codes, humans), evidence
+    return score, codes, reasons, evidence
 
 
-def _family_f(category, prior):
-    """Merchant category novelty."""
+def _family_merchant_burst(
+    ts,
+    card_id: str,
+    merchant: str,
+    prior_merchant: list[dict],
+    thresholds: dict[str, Any],
+) -> tuple[int, list[str], list[str], dict[str, Any]]:
     score = 0
     codes: list[str] = []
-    humans: list[str] = []
-    evidence: dict = {}
+    reasons: list[str] = []
 
-    prior_cats = {r["merchant_category"] for r in prior
-                  if pd.notna(r.get("merchant_category"))}
-    evidence["prior_categories"] = sorted(prior_cats)
+    cutoff = ts - pd.Timedelta(hours=24)
+    window = [r for r in prior_merchant if r["timestamp"] >= cutoff]
+    unique_cards = {r["card_id"] for r in window}
+    unique_cards.add(card_id)
+    burst = len(unique_cards)
 
-    if (category not in prior_cats and
-            len(prior) >= T.CARD_MIN_TXN_FOR_BASELINE):
-        if category in T.HIGH_RISK_CATEGORIES:
-            score += T.SCORE_CATEGORY_NOVEL_HIGH_RISK
-            codes.append("NEW_HIGH_RISK_CATEGORY")
-            humans.append(
-                f"First {category} transaction for this card — a high-risk "
-                f"category (high-value, low-frequency). "
-                f"Previously used: {', '.join(sorted(prior_cats))}."
-            )
-        else:
-            score += T.SCORE_CATEGORY_NOVEL
-            codes.append("NEW_CATEGORY")
-            humans.append(
-                f"First {category} transaction for this card. "
-                f"Previously used: {', '.join(sorted(prior_cats))}."
-            )
+    evidence = {"merchant_unique_cards_24h": int(burst)}
 
-    return score, (codes, humans), evidence
-
-
-def _family_g(merch, ts, merch_burst_lookup):
-    """Merchant burst — unique cards at this merchant in 24h ending at ts."""
-    score = 0
-    codes: list[str] = []
-    humans: list[str] = []
-    evidence: dict = {}
-
-    burst_count = _get_burst_count(merch, ts, merch_burst_lookup)
-    evidence["merchant_unique_cards_24h"] = burst_count
-
-    if burst_count >= T.MERCHANT_UNIQUE_CARDS_24H_HIGH:
-        score = T.SCORE_MERCHANT_BURST_HIGH
+    if burst >= int(thresholds.get("merchant_burst_24h_high", 7)):
+        score += int(thresholds.get("score_merchant_burst_high", 15))
         codes.append("MERCHANT_BURST_HIGH")
-        humans.append(
-            f"Merchant '{merch}' received {burst_count} unique cards in the "
-            f"past 24 hours — unusually high burst (threshold: "
-            f"{T.MERCHANT_UNIQUE_CARDS_24H_HIGH})."
+        reasons.append(
+            reason(
+                "Merchant {merchant} saw {cards:d} unique cards in 24h (high threshold {threshold:d}).",
+                merchant=merchant,
+                cards=burst,
+                threshold=int(thresholds.get("merchant_burst_24h_high", 7)),
+            )
         )
-    elif burst_count >= T.MERCHANT_UNIQUE_CARDS_24H_SUSPICIOUS:
-        score = T.SCORE_MERCHANT_BURST_SUSPICIOUS
+    elif burst >= int(thresholds.get("merchant_burst_24h_suspicious", 4)):
+        score += int(thresholds.get("score_merchant_burst_suspicious", 8))
         codes.append("MERCHANT_BURST")
-        humans.append(
-            f"Merchant '{merch}' received {burst_count} unique cards in the "
-            f"past 24 hours."
+        reasons.append(
+            reason(
+                "Merchant {merchant} saw {cards:d} unique cards in 24h (suspicious threshold {threshold:d}).",
+                merchant=merchant,
+                cards=burst,
+                threshold=int(thresholds.get("merchant_burst_24h_suspicious", 4)),
+            )
         )
 
-    return score, (codes, humans), evidence
+    return score, codes, reasons, evidence
 
 
-# ---------------------------------------------------------------------------
-# Merchant burst pre-computation
-# ---------------------------------------------------------------------------
+def _family_sequence(
+    tx: dict[str, Any],
+    prior_card: list[dict],
+    prior_timeline: list[dict],
+    geo_codes: list[str],
+    velocity_evidence: dict[str, Any],
+    thresholds: dict[str, Any],
+) -> tuple[int, list[str], list[str], dict[str, Any]]:
+    score = 0
+    codes: list[str] = []
+    reasons: list[str] = []
+    evidence: dict[str, Any] = {}
 
-def _precompute_merchant_burst(df: pd.DataFrame) -> dict:
-    """
-    For each (merchant_name, timestamp) in df, compute the number of unique
-    cards that transacted at this merchant in the 24h window ENDING at
-    (and INCLUDING) this timestamp.
+    ts = tx["timestamp"]
+    amount = float(tx["amount"])
+    merchant = str(tx["merchant_name"])
+    category = str(tx["merchant_category"])
+    channel = str(tx["channel"])
 
-    Returns: dict[merchant_name → list[(timestamp, unique_card_count)]]
-    Sorted by timestamp.
-    """
-    lookup: dict[str, list[tuple]] = {}
-    for merch, grp in df.groupby("merchant_name"):
-        grp_sorted = grp.sort_values("timestamp")
-        times  = grp_sorted["timestamp"].tolist()
-        cards  = grp_sorted["card_id"].tolist()
-        n = len(times)
-        counts = []
-        left = 0
-        window_cards: dict[str, int] = {}
-        for right in range(n):
-            t_r = times[right]
-            c_r = cards[right]
-            window_cards[c_r] = window_cards.get(c_r, 0) + 1
-            # Remove rows that fell outside the 24h window
-            while (t_r - times[left]).total_seconds() > 86400:
-                c_l = cards[left]
-                window_cards[c_l] -= 1
-                if window_cards[c_l] == 0:
-                    del window_cards[c_l]
-                left += 1
-            counts.append((t_r, len(window_cards)))
-        lookup[merch] = counts
-    return lookup
+    # H1: Rapid merchant switch with amount jump (past only).
+    if prior_card:
+        prev = prior_card[-1]
+        dt_minutes = (ts - prev["timestamp"]).total_seconds() / 60.0
+        if dt_minutes <= 10 and str(prev["merchant_name"]) != merchant and amount >= float(prev["amount"]) * 2.0:
+            score += int(thresholds.get("score_seq_rapid_switch", 6))
+            codes.append("SEQ_RAPID_MERCHANT_SWITCH")
+            reasons.append(
+                reason(
+                    "Merchant switched in {minutes:.1f}m with amount jump ${prev_amount:.2f} -> ${amount:.2f}.",
+                    minutes=dt_minutes,
+                    prev_amount=float(prev["amount"]),
+                    amount=amount,
+                )
+            )
+            evidence["seq_prev_tx_minutes"] = round(dt_minutes, 2)
+
+    # H2: Online amount ramp in 2h window.
+    cutoff_2h = ts - pd.Timedelta(hours=2)
+    prior_online = [r for r in prior_card if r["timestamp"] >= cutoff_2h and str(r["channel"]) == "online"]
+    if channel == "online" and prior_online:
+        max_prior = max(float(r["amount"]) for r in prior_online)
+        if max_prior >= 20 and amount >= 2.0 * max_prior:
+            score += int(thresholds.get("score_seq_amount_ramp", 8))
+            codes.append("SEQ_ONLINE_AMOUNT_RAMP")
+            reasons.append(
+                reason(
+                    "Online amount ramped to ${amount:.2f} from prior 2h max ${max_prior:.2f}.",
+                    amount=amount,
+                    max_prior=max_prior,
+                )
+            )
+            evidence["seq_prior_online_max_2h"] = round(max_prior, 2)
+
+    # H3: High-risk spend after low-value probe.
+    cutoff_30m = ts - pd.Timedelta(minutes=30)
+    recent = [r for r in prior_card if r["timestamp"] >= cutoff_30m]
+    low_probe = any(float(r["amount"]) <= 20 for r in recent)
+    if low_probe and amount >= 200 and category in set(thresholds.get("high_risk_categories", [])):
+        score += int(thresholds.get("score_seq_hi_after_lo", 9))
+        codes.append("SEQ_HIGH_AFTER_LOW")
+        reasons.append(
+            reason(
+                "High-risk spend ${amount:.2f} followed low-value probe(s) in prior 30m window ({count:d} txns).",
+                amount=amount,
+                count=len(recent),
+            )
+        )
+
+    # H4: New country plus burst velocity.
+    count_1h = int(velocity_evidence.get("card_txn_count_1h", 0))
+    if "NEW_MERCHANT_COUNTRY" in geo_codes and count_1h >= int(thresholds.get("card_velocity_1h_suspicious", 3)):
+        score += int(thresholds.get("score_seq_burst_new_country", 10))
+        codes.append("SEQ_NEW_COUNTRY_WITH_BURST")
+        reasons.append(
+            reason(
+                "New merchant country appears with 1h card burst count {count_1h:d}.",
+                count_1h=count_1h,
+            )
+        )
+
+    # H5: Temporal card concentration in past 30m.
+    cutoff_past_30m = ts - pd.Timedelta(minutes=30)
+    past_window = [r for r in prior_timeline if r["timestamp"] >= cutoff_past_30m]
+    unique_cards = len({str(r["card_id"]) for r in past_window} | {str(tx["card_id"])})
+    evidence["temporal_cards_30min"] = unique_cards
+    if unique_cards >= int(thresholds.get("temporal_cards_30min_suspicious", 4)):
+        score += int(thresholds.get("score_seq_temporal_cluster", 8))
+        codes.append("SEQ_TEMPORAL_CARD_CLUSTER")
+        reasons.append(
+            reason(
+                "Temporal cluster has {cards:d} unique cards in past 30m (threshold {threshold:d}).",
+                cards=unique_cards,
+                threshold=int(thresholds.get("temporal_cards_30min_suspicious", 4)),
+            )
+        )
+
+    return score, codes, reasons, evidence
 
 
-def _get_burst_count(merch: str, ts, merch_burst_lookup: dict) -> int:
-    """Binary search to find the burst count for (merch, ts)."""
-    if merch not in merch_burst_lookup:
-        return 0
-    entries = merch_burst_lookup[merch]
-    # Find exact match (each tx should appear exactly once)
-    lo, hi = 0, len(entries) - 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        if entries[mid][0] == ts:
-            return entries[mid][1]
-        elif entries[mid][0] < ts:
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    # If no exact match, return nearest prior
-    return entries[hi][1] if hi >= 0 else 0
+# TEMPORAL SAFETY: this function reads context.after for display only.
+# It must never be called from any scoring function.
+def _attach_context_views(rows: list[dict]) -> None:
+    by_time = sorted(rows, key=lambda r: r["_ts"])
+
+    # Indexes for quick subset scans.
+    by_card: dict[str, list[dict]] = {}
+    by_device: dict[str, list[dict]] = {}
+    by_ip: dict[str, list[dict]] = {}
+    by_merchant: dict[str, list[dict]] = {}
+
+    for r in by_time:
+        by_card.setdefault(str(r["card_id"]), []).append(r)
+        if r.get("device_id"):
+            by_device.setdefault(str(r["device_id"]), []).append(r)
+        if r.get("ip_address"):
+            by_ip.setdefault(str(r["ip_address"]), []).append(r)
+        by_merchant.setdefault(str(r["merchant_name"]), []).append(r)
+
+    for r in by_time:
+        tx_id = str(r["transaction_id"])
+        ts = r["_ts"]
+
+        card_rows = [x for x in by_card[str(r["card_id"])] if str(x["transaction_id"]) != tx_id]
+        card_before = [x for x in card_rows if x["_ts"] < ts][-5:]
+        card_after = [x for x in card_rows if x["_ts"] > ts][:5]
+
+        device_before: list[dict] = []
+        device_after: list[dict] = []
+        device_rows = by_device.get(str(r.get("device_id")), []) if r.get("device_id") else []
+        if device_rows:
+            others = [x for x in device_rows if str(x["transaction_id"]) != tx_id]
+            device_before = [x for x in others if x["_ts"] < ts][-5:]
+            device_after = [x for x in others if x["_ts"] > ts][:5]
+
+        ip_before: list[dict] = []
+        ip_after: list[dict] = []
+        ip_rows = by_ip.get(str(r.get("ip_address")), []) if r.get("ip_address") else []
+        ip_unique_devices = len({str(x.get("device_id")) for x in ip_rows if x.get("device_id")})
+        if ip_rows:
+            others = [x for x in ip_rows if str(x["transaction_id"]) != tx_id]
+            ip_before = [x for x in others if x["_ts"] < ts][-5:]
+            ip_after = [x for x in others if x["_ts"] > ts][:5]
+
+        merchant_rows = [x for x in by_merchant[str(r["merchant_name"])] if str(x["transaction_id"]) != tx_id]
+        merchant_before = [x for x in merchant_rows if x["_ts"] < ts][-5:]
+        merchant_after = [x for x in merchant_rows if x["_ts"] > ts][:5]
+        merchant_amounts = [float(x["amount"]) for x in by_merchant[str(r["merchant_name"])] ]
+        merchant_med = float(np.median(merchant_amounts)) if merchant_amounts else 0.0
+        merchant_p90 = float(np.percentile(merchant_amounts, 90)) if merchant_amounts else 0.0
+
+        win_start = ts - pd.Timedelta(minutes=30)
+        win_end = ts + pd.Timedelta(minutes=30)
+        timeline_rows = [x for x in by_time if win_start <= x["_ts"] <= win_end]
+        timeline_rows = sorted(timeline_rows, key=lambda x: x["_ts"])
+
+        timeline_cards = len({str(x["card_id"]) for x in timeline_rows})
+        timeline_devices = len({str(x["device_id"]) for x in timeline_rows if x.get("device_id")})
+        timeline_ips = len({str(x["ip_address"]) for x in timeline_rows if x.get("ip_address")})
+
+        r.setdefault("supporting_evidence", {})
+        r["supporting_evidence"]["context"] = {
+            "card": {
+                "before": [_context_row(x, ts) for x in card_before],
+                "after": [_context_row(x, ts) for x in card_after],
+            },
+            "device": {
+                "before": [_context_row(x, ts) for x in device_before],
+                "after": [_context_row(x, ts) for x in device_after],
+            },
+            "ip": {
+                "before": [_context_row(x, ts) for x in ip_before],
+                "after": [_context_row(x, ts) for x in ip_after],
+                "unique_devices": ip_unique_devices,
+            },
+            "merchant": {
+                "before": [_context_row(x, ts) for x in merchant_before],
+                "after": [_context_row(x, ts) for x in merchant_after],
+                "median_amount": round(merchant_med, 2),
+                "p90_amount": round(merchant_p90, 2),
+                "current_multiple_vs_median": round(float(r["amount"]) / merchant_med, 2) if merchant_med > 0 else 0,
+            },
+            "timeline": {
+                "summary": {
+                    "cards": timeline_cards,
+                    "devices": timeline_devices,
+                    "ips": timeline_ips,
+                },
+                "rows": [_timeline_row(x, ts, tx_id) for x in timeline_rows],
+            },
+        }
 
 
-# ---------------------------------------------------------------------------
-# Risk labelling and flagging
-# ---------------------------------------------------------------------------
+def _context_row(r: dict[str, Any], ts) -> dict[str, Any]:
+    return {
+        "transaction_id": r["transaction_id"],
+        "timestamp": r["timestamp"],
+        "card_id": r["card_id"],
+        "amount": r["amount"],
+        "merchant_name": r["merchant_name"],
+        "merchant_category": r["merchant_category"],
+        "channel": r["channel"],
+        "is_flagged": r.get("is_flagged", False),
+        "fraud_score": r.get("fraud_score", 0),
+        "delta_minutes": round((r["_ts"] - ts).total_seconds() / 60.0, 1),
+    }
+
+
+def _timeline_row(r: dict[str, Any], ts, current_tx_id: str) -> dict[str, Any]:
+    return {
+        "transaction_id": r["transaction_id"],
+        "delta_minutes": round((r["_ts"] - ts).total_seconds() / 60.0, 1),
+        "timestamp": r["timestamp"],
+        "card_id": r["card_id"],
+        "device_id": r.get("device_id"),
+        "ip_address": r.get("ip_address"),
+        "merchant_name": r["merchant_name"],
+        "amount": r["amount"],
+        "is_flagged": r.get("is_flagged", False),
+        "is_current": str(r["transaction_id"]) == current_tx_id,
+    }
+
 
 def _risk_label(score: int) -> str:
     for label, (lo, hi) in T.RISK_LABEL_BANDS.items():
@@ -724,20 +782,9 @@ def _risk_label(score: int) -> str:
     return "low"
 
 
-def _rank_and_flag(scored: list[dict], threshold: int) -> list[dict]:
-    for r in scored:
-        r["is_flagged"] = r["fraud_score"] >= threshold
-    return sorted(scored, key=lambda x: x["fraud_score"], reverse=True)
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 def _mad(series: pd.Series) -> float:
-    """Median Absolute Deviation."""
     series = series.dropna()
     if len(series) == 0:
         return 1.0
     med = float(series.median())
-    return float((series - med).abs().median())
+    return float((series - med).abs().median()) or 1.0

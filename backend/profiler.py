@@ -199,6 +199,7 @@ def run_profiler(csv_path: str, verbose: bool = True) -> dict:
     online_df = df[df["channel"] == "online"].copy()
 
     dev_card_counts = online_df.groupby("device_id")["card_id"].nunique()
+    profile["device_card_counts"] = [int(v) for v in dev_card_counts.tolist()]
     profile["device_unique_card_counts"] = {
         "total_unique_devices": int(dev_card_counts.shape[0]),
         "devices_with_gt1_cards": int((dev_card_counts > 1).sum()),
@@ -207,6 +208,7 @@ def run_profiler(csv_path: str, verbose: bool = True) -> dict:
     }
 
     ip_card_counts = online_df.groupby("ip_address")["card_id"].nunique()
+    profile["ip_card_counts"] = [int(v) for v in ip_card_counts.tolist()]
     profile["ip_unique_card_counts"] = {
         "total_unique_ips": int(ip_card_counts.shape[0]),
         "ips_with_gt1_cards": int((ip_card_counts > 1).sum()),
@@ -224,6 +226,7 @@ def run_profiler(csv_path: str, verbose: bool = True) -> dict:
         card_max_1h[card_id] = rolling_window_max(times, 3600)
 
     card_max_1h_series = pd.Series(card_max_1h)
+    profile["card_1h_max_velocities"] = [int(v) for v in card_max_1h_series.tolist()]
     profile["card_velocity_1h"] = {
         "max": int(card_max_1h_series.max()),
         "p95": float(card_max_1h_series.quantile(0.95)),
@@ -252,12 +255,14 @@ def run_profiler(csv_path: str, verbose: bool = True) -> dict:
             times = sorted(grp["timestamp"].dropna().tolist())
             dev_max_1h[str(dev_id)] = rolling_window_max(times, 3600)
         dev_max_1h_series = pd.Series(dev_max_1h)
+        profile["device_card_counts_1h"] = [int(v) for v in dev_max_1h_series.tolist()]
         profile["device_velocity_1h"] = {
             "max": int(dev_max_1h_series.max()),
             "p95": float(dev_max_1h_series.quantile(0.95)),
             "p99": float(dev_max_1h_series.quantile(0.99)),
         }
     else:
+        profile["device_card_counts_1h"] = []
         profile["device_velocity_1h"] = {"max": 0, "p95": 0, "p99": 0}
 
     # Per-IP 1h
@@ -303,6 +308,7 @@ def run_profiler(csv_path: str, verbose: bool = True) -> dict:
         merch_burst[merch] = max_unique
 
     merch_burst_series = pd.Series(merch_burst)
+    profile["merchant_24h_bursts"] = [int(v) for v in merch_burst_series.tolist()]
     top10_burst = merch_burst_series.sort_values(ascending=False).head(10)
     profile["merchant_burst_24h"] = {
         "max": int(merch_burst_series.max()),
@@ -310,6 +316,24 @@ def run_profiler(csv_path: str, verbose: bool = True) -> dict:
         "p99": float(merch_burst_series.quantile(0.99)),
         "top10": top10_burst.to_dict(),
     }
+
+    # Temporal concentration: unique cards in ±30 minutes around each txn.
+    ts_df = df.sort_values("timestamp").reset_index(drop=True)
+    times = ts_df["timestamp"].tolist()
+    cards = ts_df["card_id"].tolist()
+    left = 0
+    right = 0
+    n = len(ts_df)
+    temporal_counts = []
+    for i in range(n):
+        t = times[i]
+        while left < n and (t - times[left]).total_seconds() > 1800:
+            left += 1
+        while right + 1 < n and (times[right + 1] - t).total_seconds() <= 1800:
+            right += 1
+        window_cards = set(cards[left : right + 1])
+        temporal_counts.append(len(window_cards))
+    profile["temporal_30min_card_counts"] = temporal_counts
 
     # -----------------------------------------------------------------------
     # 0.10 Write docs/data_profile.md
