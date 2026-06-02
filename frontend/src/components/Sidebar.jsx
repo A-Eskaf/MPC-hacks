@@ -1,5 +1,13 @@
-import React, {useMemo} from 'react';
+import React from 'react';
 
+/**
+ * RISK LEVEL COLOR GUIDE (shown inline next to each transaction)
+ * Each color tells you how dangerous this transaction looks:
+ *   🔴 Critical  = act immediately (score 80–100)
+ *   🟠 High      = act soon       (score 60–79)
+ *   🟡 Review    = use judgment   (score 40–59)
+ *   🟢 Low       = likely safe    (score below 40)
+ */
 const RISK_COLORS = {
     critical: '#EF4444',
     high: '#F97316',
@@ -7,99 +15,80 @@ const RISK_COLORS = {
     low: '#22C55E',
 };
 
+const RISK_LABELS = {
+    critical: '🔴 Critical',
+    high: '🟠 High Risk',
+    review: '🟡 Needs Review',
+    low: '🟢 Low Risk',
+};
+
+/**
+ * A single row in the transaction list.
+ * Shows: Risk level badge  |  Transaction ID  |  Store  |  Amount
+ * Blue left border = currently selected transaction
+ */
 function QueueRow({tx, selectedId, onSelect}) {
     const isSelected = tx.transaction_id === selectedId;
+    const riskColor = RISK_COLORS[tx.display_risk_label] || '#94A3B8';
     return (
         <button
             onClick={() => onSelect(tx.transaction_id)}
             className='w-full text-left px-3 py-2 border-b'
             style={{
-                background: isSelected ? '#152035' : 'transparent',
-                borderColor: 'rgba(255,255,255,0.05)',
+                background: isSelected ? '#EEF4FF' : '#FFFFFF',
+                borderColor: '#E2E8F0',
                 borderLeft: isSelected
-                    ? '3px solid #1A6BFF'
-                    : '3px solid transparent',
+                    ? '4px solid #1A6BFF'
+                    : '4px solid transparent',
             }}
+            title={`Click to review this transaction. Risk: ${tx.display_risk_label}, Score: ${tx.display_score}/100`}
         >
+            {/* Top row: risk badge + score */}
             <div className='flex items-center justify-between gap-2'>
-                <span className='font-mono text-xs' style={{color: '#8A95A8'}}>
-                    {tx.transaction_id}
-                </span>
                 <span
-                    className='text-xs font-bold px-2 py-0.5 rounded'
+                    className='text-xs font-bold px-2 py-0.5 rounded-full'
                     style={{
-                        background:
-                            RISK_COLORS[tx.display_risk_label] || '#555',
+                        background: riskColor,
+                        color: '#fff',
+                        fontSize: 10,
                     }}
                 >
-                    {tx.display_score}
+                    {RISK_LABELS[tx.display_risk_label] ||
+                        tx.display_risk_label}
+                </span>
+                <span
+                    className='text-xs font-mono font-bold'
+                    style={{color: riskColor}}
+                    title='Fraud score out of 100'
+                >
+                    {tx.display_score}/100
                 </span>
             </div>
+            {/* Bottom row: store + amount */}
             <div className='flex items-center justify-between mt-1 text-xs'>
                 <span
-                    className='truncate'
-                    style={{color: '#fff', maxWidth: 120}}
+                    className='truncate font-medium'
+                    style={{color: '#0F172A', maxWidth: 130}}
+                    title='Store or merchant name'
                 >
                     {tx.merchant_name}
                 </span>
-                <span style={{color: '#8A95A8'}}>
+                <span
+                    className='font-mono'
+                    style={{color: '#475569'}}
+                    title='Transaction amount'
+                >
                     ${Number(tx.amount).toFixed(2)}
                 </span>
             </div>
+            {/* Transaction ID (small, below) */}
+            <div
+                className='mt-0.5 text-xs font-mono'
+                style={{color: '#94A3B8', fontSize: 10}}
+            >
+                ID: {tx.transaction_id}
+            </div>
         </button>
-    );
-}
-
-function Histogram({scores, cutoff, onCutoffChange}) {
-    const bins = useMemo(() => {
-        const counts = new Array(10).fill(0);
-        for (const s of scores) {
-            const idx = Math.min(9, Math.floor((s / 100) * 10));
-            counts[idx] += 1;
-        }
-        const max = Math.max(1, ...counts);
-        return counts.map((c, i) => ({
-            from: i * 10,
-            to: i * 10 + 9,
-            count: c,
-            heightPct: (c / max) * 100,
-        }));
-    }, [scores]);
-
-    return (
-        <div className='px-3 py-2'>
-            <div className='text-xs mb-1' style={{color: '#8A95A8'}}>
-                Score distribution (cutoff: {cutoff})
-            </div>
-            <div className='h-16 flex items-end gap-1 relative'>
-                {bins.map((b) => (
-                    <div
-                        key={b.from}
-                        className='flex-1 rounded-t'
-                        style={{
-                            height: `${b.heightPct}%`,
-                            background: 'rgba(124,179,255,0.35)',
-                        }}
-                        title={`${b.from}-${b.to}: ${b.count}`}
-                    />
-                ))}
-                <div
-                    className='absolute top-0 bottom-0 w-0.5'
-                    style={{
-                        left: `${cutoff}%`,
-                        background: '#EAB308',
-                    }}
-                />
-                <input
-                    type='range'
-                    min={35}
-                    max={95}
-                    value={cutoff}
-                    onChange={(e) => onCutoffChange(Number(e.target.value))}
-                    className='absolute inset-0 opacity-0 cursor-ew-resize'
-                />
-            </div>
-        </div>
     );
 }
 
@@ -121,10 +110,6 @@ export default function Sidebar({
     selectedId,
     onSelect,
 }) {
-    const allScores = [...activeQueue, ...deprioritisedQueue].map(
-        (t) => t.display_score,
-    );
-
     const toggleRisk = (label) => {
         const next = riskFilter.includes(label)
             ? riskFilter.filter((x) => x !== label)
@@ -134,90 +119,191 @@ export default function Sidebar({
 
     return (
         <aside
-            className='w-80 shrink-0 flex flex-col'
+            className='w-80 shrink-0 flex flex-col overflow-y-auto'
             style={{
-                background: '#121D30',
-                borderRight: '1px solid rgba(255,255,255,0.1)',
+                background: '#FFFFFF',
+                borderRight: '2px solid #E2E8F0',
             }}
         >
-            <div
-                className='p-3 border-b'
-                style={{borderColor: 'rgba(255,255,255,0.08)'}}
-            >
+            {/* ── Search & Filters ── */}
+            <div className='p-3 border-b' style={{borderColor: '#E2E8F0'}}>
+                {/* Search */}
+                <div
+                    className='text-xs font-semibold mb-1'
+                    style={{color: '#0F172A'}}
+                >
+                    🔍 Search Transactions
+                </div>
                 <input
                     ref={searchRef}
                     value={searchValue}
                     onChange={(e) => onSearchChange(e.target.value)}
-                    placeholder='Search tx, merchant, card, device, ip, reasons...'
-                    className='w-full rounded px-3 py-2 text-sm'
+                    placeholder='Type a transaction ID, store name, card, device, IP, or fraud reason…'
+                    className='w-full rounded px-3 py-2 text-xs'
                     style={{
-                        background: '#0B1221',
-                        color: '#fff',
-                        border: '1px solid rgba(255,255,255,0.12)',
+                        background: '#F8FAFC',
+                        color: '#0F172A',
+                        border: '1px solid #CBD5E1',
                     }}
                 />
+                <div className='mt-1 text-xs' style={{color: '#64748B'}}>
+                    Searches across: transaction ID (e.g. tx_001002), store
+                    name, card number, device ID, IP address, and fraud signal
+                    text.
+                </div>
 
-                <div className='mt-2 flex gap-1 flex-wrap'>
-                    {['critical', 'high', 'review', 'low'].map((r) => (
+                {/* Risk level filter */}
+                <div
+                    className='mt-3 text-xs font-semibold mb-1'
+                    style={{color: '#0F172A'}}
+                >
+                    Show Risk Levels (click to toggle on/off)
+                </div>
+                <div className='flex gap-1 flex-wrap'>
+                    {[
+                        {
+                            key: 'critical',
+                            label: '🔴 Critical',
+                            color: '#EF4444',
+                        },
+                        {key: 'high', label: '🟠 High Risk', color: '#F97316'},
+                        {
+                            key: 'review',
+                            label: '🟡 Needs Review',
+                            color: '#EAB308',
+                        },
+                        {key: 'low', label: '🟢 Low Risk', color: '#22C55E'},
+                    ].map(({key, label}) => (
                         <button
-                            key={r}
-                            onClick={() => toggleRisk(r)}
-                            className='px-2 py-0.5 text-xs rounded capitalize'
+                            key={key}
+                            onClick={() => toggleRisk(key)}
+                            className='px-2 py-0.5 text-xs rounded'
                             style={{
-                                background: riskFilter.includes(r)
-                                    ? '#1A6BFF'
-                                    : 'rgba(255,255,255,0.06)',
-                                color: riskFilter.includes(r)
+                                background: riskFilter.includes(key)
+                                    ? RISK_COLORS[key]
+                                    : '#F1F5F9',
+                                color: riskFilter.includes(key)
                                     ? '#fff'
-                                    : '#8A95A8',
+                                    : '#475569',
+                                border: riskFilter.includes(key)
+                                    ? 'none'
+                                    : '1px solid #E2E8F0',
+                                fontWeight: riskFilter.includes(key)
+                                    ? 700
+                                    : 400,
                             }}
+                            title={
+                                riskFilter.includes(key)
+                                    ? `Click to HIDE ${label} transactions`
+                                    : `Click to SHOW ${label} transactions`
+                            }
                         >
-                            {r}
+                            {label}
                         </button>
                     ))}
                 </div>
-
-                <div className='mt-2 grid grid-cols-2 gap-2'>
-                    <select
-                        value={channel}
-                        onChange={(e) => onChannelChange(e.target.value)}
-                        className='rounded px-2 py-1 text-xs'
-                        style={{background: '#0B1221', color: '#C8D0DE'}}
-                    >
-                        <option value='all'>all channels</option>
-                        <option value='online'>online</option>
-                        <option value='in_person'>in_person</option>
-                        <option value='atm'>atm</option>
-                    </select>
-                    <select
-                        value={sort}
-                        onChange={(e) => onSortChange(e.target.value)}
-                        className='rounded px-2 py-1 text-xs'
-                        style={{background: '#0B1221', color: '#C8D0DE'}}
-                    >
-                        <option value='score_desc'>score desc</option>
-                        <option value='score_asc'>score asc</option>
-                        <option value='amount_desc'>amount desc</option>
-                        <option value='ts_desc'>time desc</option>
-                        <option value='ts_asc'>time asc</option>
-                    </select>
+                <div className='mt-1 text-xs' style={{color: '#64748B'}}>
+                    {riskFilter.length === 4
+                        ? 'All risk levels shown. Click a button above to hide that level.'
+                        : `Showing: ${riskFilter.join(', ')}. Click a highlighted button to hide it.`}
                 </div>
 
-                <div className='text-xs mt-2' style={{color: '#8A95A8'}}>
-                    Base cutoff {baseCutoff} {'->'} active cutoff {cutoff}
+                {/* Payment type + sort */}
+                <div className='mt-3 grid grid-cols-2 gap-2'>
+                    <div>
+                        <div
+                            className='text-xs font-semibold mb-1'
+                            style={{color: '#0F172A'}}
+                        >
+                            Payment Type
+                        </div>
+                        <select
+                            value={channel}
+                            onChange={(e) => onChannelChange(e.target.value)}
+                            className='w-full rounded px-2 py-1.5 text-xs'
+                            style={{
+                                background: '#F8FAFC',
+                                color: '#334155',
+                                border: '1px solid #CBD5E1',
+                            }}
+                            title='Filter by how the payment was made'
+                        >
+                            <option value='all'>All Payment Types</option>
+                            <option value='online'>Online (internet)</option>
+                            <option value='in_person'>
+                                In-Person (card swipe)
+                            </option>
+                            <option value='atm'>ATM Withdrawal</option>
+                        </select>
+                    </div>
+                    <div>
+                        <div
+                            className='text-xs font-semibold mb-1'
+                            style={{color: '#0F172A'}}
+                        >
+                            Sort Order
+                        </div>
+                        <select
+                            value={sort}
+                            onChange={(e) => onSortChange(e.target.value)}
+                            className='w-full rounded px-2 py-1.5 text-xs'
+                            style={{
+                                background: '#F8FAFC',
+                                color: '#334155',
+                                border: '1px solid #CBD5E1',
+                            }}
+                            title='Choose how the list is ordered'
+                        >
+                            <option value='score_desc'>
+                                Highest Risk First ↓
+                            </option>
+                            <option value='score_asc'>
+                                Lowest Risk First ↑
+                            </option>
+                            <option value='amount_desc'>
+                                Largest Amount First ↓
+                            </option>
+                            <option value='ts_desc'>Most Recent First ↓</option>
+                            <option value='ts_asc'>Oldest First ↑</option>
+                        </select>
+                    </div>
+                </div>
+                <div className='mt-1 text-xs' style={{color: '#64748B'}}>
+                    Sort only changes ordering — it does NOT affect fraud
+                    scores.
                 </div>
             </div>
 
-            <Histogram
-                scores={allScores}
-                cutoff={cutoff}
-                onCutoffChange={onCutoffChange}
-            />
-
-            <div className='text-xs px-3 py-1' style={{color: '#8A95A8'}}>
-                Active ({activeQueue.length})
+            {/* ── Priority Queue ── */}
+            <div
+                className='px-3 py-2 flex items-center gap-2'
+                style={{
+                    background: '#EFF6FF',
+                    borderBottom: '1px solid #BFDBFE',
+                }}
+            >
+                <span className='text-xs font-bold' style={{color: '#1D4ED8'}}>
+                    ⚡ Priority Queue — Review These First
+                </span>
+                <span
+                    className='text-xs px-2 py-0.5 rounded-full font-bold'
+                    style={{background: '#1D4ED8', color: '#fff'}}
+                >
+                    {activeQueue.length}
+                </span>
             </div>
-            <div className='flex-1 overflow-y-auto'>
+
+            <div>
+                {activeQueue.length === 0 && (
+                    <div
+                        className='px-3 py-4 text-xs text-center'
+                        style={{color: '#64748B'}}
+                    >
+                        No transactions in the priority queue.
+                        <br />
+                        Try lowering the threshold or adjusting the risk filter.
+                    </div>
+                )}
                 {activeQueue.map((tx) => (
                     <QueueRow
                         key={tx.transaction_id}
@@ -230,10 +316,35 @@ export default function Sidebar({
                 {deprioritisedQueue.length > 0 && (
                     <>
                         <div
-                            className='text-xs px-3 py-2'
-                            style={{color: '#8A95A8'}}
+                            className='px-3 py-2 flex items-center gap-2'
+                            style={{
+                                background: '#F8FAFC',
+                                borderTop: '1px solid #E2E8F0',
+                                borderBottom: '1px solid #E2E8F0',
+                            }}
                         >
-                            Deprioritised ({deprioritisedQueue.length})
+                            <span
+                                className='text-xs font-semibold'
+                                style={{color: '#64748B'}}
+                            >
+                                ⏳ Lower Priority — Can Review Later
+                            </span>
+                            <span
+                                className='text-xs px-2 py-0.5 rounded-full'
+                                style={{
+                                    background: '#E2E8F0',
+                                    color: '#475569',
+                                }}
+                            >
+                                {deprioritisedQueue.length}
+                            </span>
+                        </div>
+                        <div
+                            className='px-3 py-1 text-xs'
+                            style={{color: '#94A3B8'}}
+                        >
+                            These scored below the threshold ({cutoff}). They
+                            may still be fraud but are less urgent.
                         </div>
                         {deprioritisedQueue.map((tx) => (
                             <QueueRow

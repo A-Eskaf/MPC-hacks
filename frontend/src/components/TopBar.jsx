@@ -1,11 +1,34 @@
 import React from 'react';
 import {exportUrl} from '../api';
 
-function Stat({label, value, color}) {
+function Stat({label, value, color, title}) {
     return (
-        <div className='text-xs'>
-            <div style={{color: '#8A95A8'}}>{label}</div>
-            <div style={{color: color || '#fff', fontWeight: 700}}>{value}</div>
+        <div
+            className='flex flex-col items-center px-3 py-1.5 rounded'
+            style={{
+                background: '#F8FAFC',
+                border: '1px solid #E2E8F0',
+                minWidth: 64,
+            }}
+            title={title}
+        >
+            <div className='flex items-center gap-1'>
+                {color && (
+                    <span
+                        className='inline-block w-2 h-2 rounded-full flex-shrink-0'
+                        style={{background: color}}
+                    />
+                )}
+                <span
+                    className='text-sm font-bold'
+                    style={{color: color || '#0F172A'}}
+                >
+                    {value ?? '…'}
+                </span>
+            </div>
+            <div className='text-xs mt-0' style={{color: '#64748B'}}>
+                {label}
+            </div>
         </div>
     );
 }
@@ -14,80 +37,101 @@ export default function TopBar({
     stats,
     showAudit,
     onToggleAudit,
-    onToggleTuning,
-    showTuning,
+    onToggleHelp,
 }) {
     return (
         <header
-            className='h-16 px-5 flex items-center justify-between'
+            className='px-5 flex items-center justify-between gap-4'
             style={{
-                background: '#121D30',
-                borderBottom: '1px solid rgba(255,255,255,0.1)',
+                background: '#FFFFFF',
+                borderBottom: '2px solid #E2E8F0',
+                height: 56,
+                flexShrink: 0,
             }}
         >
-            <div className='flex items-center gap-3'>
-                <div className='text-white font-bold text-lg'>Valsoft</div>
-                <div style={{color: '#8A95A8'}}>Fraud Hunter</div>
+            {/* Brand */}
+            <div className='flex items-center gap-2 shrink-0'>
+                <span className='font-extrabold text-xl' style={{color: '#0F172A'}}>Valsoft</span>
+                <span className='font-semibold text-base' style={{color: '#1A6BFF'}}>Fraud Hunter</span>
             </div>
 
-            <div className='flex items-center gap-4'>
+            {/* Stats */}
+            <div className='flex items-center gap-2' style={{flexShrink: 0}}>
                 <Stat
                     label='Flagged'
-                    value={stats?.flagged ?? '...'}
+                    value={stats?.flagged ?? '…'}
                     color='#F97316'
+                    title='Total transactions waiting for your review'
                 />
-                <Stat label='Reviewed' value={stats?.reviewed ?? '...'} />
+                <Stat
+                    label='Reviewed'
+                    value={stats?.reviewed ?? '…'}
+                    title='Decisions you have made so far this session'
+                />
                 <Stat
                     label='Escalated'
-                    value={stats?.escalated ?? '...'}
+                    value={stats?.escalated ?? '…'}
                     color='#EF4444'
+                    title='Transactions you sent to a senior analyst as urgent'
                 />
                 <Stat
                     label='Dismissed'
-                    value={stats?.dismissed ?? '...'}
-                    color='#8A95A8'
+                    value={stats?.dismissed ?? '…'}
+                    color='#6B7280'
+                    title='Transactions you marked as false alarms'
                 />
                 <Stat
-                    label='Cutoff'
-                    value={stats?.active_cutoff ?? '...'}
+                    label='Threshold'
+                    value={stats?.active_cutoff ?? '…'}
                     color='#EAB308'
+                    title='Minimum risk score needed to appear in the priority queue'
                 />
             </div>
 
-            <div className='flex items-center gap-2'>
+            {/* Buttons */}
+            <div className='flex items-center gap-2 shrink-0'>
                 <a
                     href={exportUrl()}
-                    className='px-3 py-1.5 rounded text-xs'
+                    className='px-3 py-1.5 rounded text-xs font-medium'
                     style={{
-                        border: '1px solid rgba(255,255,255,0.2)',
-                        color: '#8A95A8',
+                        border: '1px solid #CBD5E1',
+                        color: '#334155',
+                        background: '#F8FAFC',
+                        textDecoration: 'none',
+                        whiteSpace: 'nowrap',
                     }}
+                    title='Download all flagged transactions as a spreadsheet'
                 >
-                    Export Flags CSV
+                    ⬇ Export CSV
                 </a>
                 <button
-                    onClick={onToggleTuning}
-                    className='px-3 py-1.5 rounded text-xs'
+                    onClick={onToggleHelp}
+                    className='px-3 py-1.5 rounded text-xs font-semibold'
                     style={{
-                        border: '1px solid rgba(255,255,255,0.2)',
-                        color: showTuning ? '#fff' : '#8A95A8',
-                        background: showTuning ? '#1A6BFF' : 'transparent',
+                        border: '1px solid #BFDBFE',
+                        color: '#1D4ED8',
+                        background: '#EFF6FF',
+                        whiteSpace: 'nowrap',
                     }}
+                    title='Open the quick-start guide — explains every term and button'
                 >
-                    Settings
+                    ? Help
                 </button>
                 <button
                     onClick={onToggleAudit}
-                    className='px-3 py-1.5 rounded text-xs'
+                    className='px-3 py-1.5 rounded text-xs font-medium'
                     style={{
-                        border: '1px solid rgba(255,255,255,0.2)',
-                        color: showAudit ? '#fff' : '#8A95A8',
-                        background: showAudit ? '#1A6BFF' : 'transparent',
+                        border: '1px solid #CBD5E1',
+                        color: showAudit ? '#fff' : '#334155',
+                        background: showAudit ? '#1A6BFF' : '#F8FAFC',
+                        whiteSpace: 'nowrap',
                     }}
+                    title='Show or hide your decision history panel on the right'
                 >
-                    Audit Log
+                    📋 History
                 </button>
             </div>
         </header>
     );
 }
+

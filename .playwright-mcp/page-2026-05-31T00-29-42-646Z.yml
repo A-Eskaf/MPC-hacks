@@ -1,0 +1,85 @@
+- generic [ref=e3]:
+  - banner [ref=e4]:
+    - generic [ref=e5]:
+      - generic [ref=e6]: Valsoft
+      - generic [ref=e7]: Fraud Hunter
+    - generic [ref=e8]:
+      - generic "Total transactions waiting for your review" [ref=e9]:
+        - generic [ref=e12]: …
+        - generic [ref=e13]: Flagged
+      - generic "Decisions you have made so far this session" [ref=e14]:
+        - generic [ref=e16]: …
+        - generic [ref=e17]: Reviewed
+      - generic "Transactions you sent to a senior analyst as urgent" [ref=e18]:
+        - generic [ref=e21]: …
+        - generic [ref=e22]: Escalated
+      - generic "Transactions you marked as false alarms" [ref=e23]:
+        - generic [ref=e26]: …
+        - generic [ref=e27]: Dismissed
+      - generic "Minimum risk score needed to appear in the priority queue" [ref=e28]:
+        - generic [ref=e31]: …
+        - generic [ref=e32]: Threshold
+    - generic [ref=e33]:
+      - link "⬇ Export CSV" [ref=e34] [cursor=pointer]:
+        - /url: /api/export
+      - button "? Help" [ref=e35]
+      - button "📋 History" [ref=e36]
+  - generic [ref=e37]:
+    - complementary [ref=e38]:
+      - generic [ref=e39]:
+        - generic [ref=e40]: 🔍 Search Transactions
+        - textbox "Type a transaction ID, store name, card, device, IP, or fraud reason…" [ref=e41]
+        - generic [ref=e42]: "Searches across: transaction ID (e.g. tx_001002), store name, card number, device ID, IP address, and fraud signal text."
+        - generic [ref=e43]: Show Risk Levels (click to toggle on/off)
+        - generic [ref=e44]:
+          - button "🔴 Critical" [ref=e45]
+          - button "🟠 High Risk" [ref=e46]
+          - button "🟡 Needs Review" [ref=e47]
+          - button "🟢 Low Risk" [ref=e48]
+        - generic [ref=e49]: "Showing: critical, high, review. Click a highlighted button to hide it."
+        - generic [ref=e50]:
+          - generic [ref=e51]:
+            - generic [ref=e52]: Payment Type
+            - combobox "Filter by how the payment was made" [ref=e53]:
+              - option "All Payment Types" [selected]
+              - option "Online (internet)"
+              - option "In-Person (card swipe)"
+              - option "ATM Withdrawal"
+          - generic [ref=e54]:
+            - generic [ref=e55]: Sort Order
+            - combobox "Choose how the list is ordered" [ref=e56]:
+              - option "Highest Risk First ↓" [selected]
+              - option "Lowest Risk First ↑"
+              - option "Largest Amount First ↓"
+              - option "Most Recent First ↓"
+              - option "Oldest First ↑"
+        - generic [ref=e57]: Sort only changes ordering — it does NOT affect fraud scores.
+      - generic [ref=e58]:
+        - generic [ref=e59]: ⚡ Priority Queue — Review These First
+        - generic [ref=e60]: "0"
+      - generic [ref=e62]:
+        - text: No transactions in the priority queue.
+        - text: Try lowering the threshold or adjusting the risk filter.
+    - main [ref=e63]:
+      - generic [ref=e64]:
+        - generic [ref=e65]: 👈
+        - generic [ref=e66]: Select a transaction to review
+        - generic [ref=e67]: Click any row in the left panel to see its full details here.
+    - complementary [ref=e68]:
+      - generic [ref=e70]:
+        - generic [ref=e71]:
+          - generic [ref=e72]: 📋 Review History
+          - generic [ref=e73]: Every decision you make is recorded here
+        - generic [ref=e74]: 0 decisions
+      - generic [ref=e76]:
+        - generic [ref=e77]: 📭
+        - text: No decisions yet.
+        - text: Select a transaction on the left, review the evidence, then use the
+        - strong [ref=e78]: Approve
+        - text: ","
+        - strong [ref=e79]: Dismiss
+        - text: ", or"
+        - strong [ref=e80]: Escalate
+        - text: buttons to make your first decision.
+      - link "⬇ Download Review History (CSV)" [ref=e82] [cursor=pointer]:
+        - /url: /api/audit/export

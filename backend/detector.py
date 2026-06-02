@@ -84,6 +84,7 @@ def score_transactions(csv_path: str, flag_threshold: int | None = None) -> list
     card_history: dict[str, list[dict]] = {}
     merchant_history: dict[str, list[dict]] = {}
     timeline_history: list[dict] = []
+    card_prior_scores: dict[str, list[int]] = {}  # track prior scores per card
 
     scored_rows: list[dict] = []
 
@@ -148,6 +149,7 @@ def score_transactions(csv_path: str, flag_threshold: int | None = None) -> list
             geo_codes=fam_geo[1],
             velocity_evidence=fam_velocity[3],
             thresholds=thresholds,
+            card_prior_scores=card_prior_scores.get(card_id, []),
         )
 
         family_scores = {
@@ -181,6 +183,7 @@ def score_transactions(csv_path: str, flag_threshold: int | None = None) -> list
         card_history.setdefault(card_id, []).append(rec)
         merchant_history.setdefault(merchant, []).append(rec)
         timeline_history.append(rec)
+        card_prior_scores.setdefault(card_id, []).append(int(fraud_score))
 
     scores = [r["fraud_score"] for r in scored_rows]
     floor = float(thresholds.get("flag_floor", 35))
@@ -560,6 +563,7 @@ def _family_sequence(
     geo_codes: list[str],
     velocity_evidence: dict[str, Any],
     thresholds: dict[str, Any],
+    card_prior_scores: list[int] | None = None,
 ) -> tuple[int, list[str], list[str], dict[str, Any]]:
     score = 0
     codes: list[str] = []
@@ -648,6 +652,80 @@ def _family_sequence(
                 threshold=int(thresholds.get("temporal_cards_30min_suspicious", 4)),
             )
         )
+
+    min_hist = int(thresholds.get("card_min_history", 3))
+
+    # H6: Channel anomaly — card historically in-person/ATM, first online transaction.
+    if channel == "online" and len(prior_card) >= min_hist:
+        prior_online_count = sum(1 for r in prior_card if str(r["channel"]) == "online")
+        if prior_online_count == 0:
+            score += int(thresholds.get("score_channel_anomaly", 8))
+            codes.append("SEQ_CHANNEL_ANOMALY")
+            reasons.append(
+                reason(
+                    "Card's first online transaction after {count:d} prior transactions (all in-person/ATM).",
+                    count=len(prior_card),
+                )
+            )
+            evidence["channel_anomaly_prior_count"] = len(prior_card)
+
+    # H7: First-time purchase in a high-risk category.
+    high_risk_cats = set(thresholds.get("high_risk_categories", []))
+    if category in high_risk_cats and len(prior_card) >= min_hist:
+        prior_categories = {str(r["merchant_category"]) for r in prior_card}
+        if category not in prior_categories:
+            score += int(thresholds.get("score_first_high_risk_category", 7))
+            codes.append("SEQ_FIRST_HIGH_RISK_CATEGORY")
+            reasons.append(
+                reason(
+                    "First {category} purchase for this card ({count:d} prior transactions, none in {category}).",
+                    category=category,
+                    count=len(prior_card),
+                )
+            )
+
+    # H8: Time-of-day anomaly — transaction in a 4-hour window the card has never used.
+    if len(prior_card) >= min_hist and hasattr(ts, "hour"):
+        prior_hours = [r["timestamp"].hour for r in prior_card if hasattr(r["timestamp"], "hour")]
+        if prior_hours:
+            tx_window = ts.hour // 4  # 0-3=0, 4-7=1, 8-11=2, 12-15=3, 16-19=4, 20-23=5
+            prior_windows = {h // 4 for h in prior_hours}
+            if tx_window not in prior_windows:
+                score += int(thresholds.get("score_time_anomaly", 6))
+                codes.append("SEQ_TIME_ANOMALY")
+                reasons.append(
+                    reason(
+                        "Transaction at {hour:02d}:xx is outside this card's typical hours (no prior activity in {window_start:02d}:00–{window_end:02d}:59 window).",
+                        hour=ts.hour,
+                        window_start=tx_window * 4,
+                        window_end=tx_window * 4 + 3,
+                    )
+                )
+                evidence["time_anomaly_hour"] = ts.hour
+                evidence["time_anomaly_prior_windows"] = sorted(prior_windows)
+
+    # H9: Card risk accumulation — card has multiple prior anomalous transactions.
+    if card_prior_scores:
+        anomalous_prior = sum(1 for s in card_prior_scores if s >= 25)
+        evidence["card_prior_anomalous_count"] = anomalous_prior
+        if anomalous_prior >= 3:
+            score += int(thresholds.get("score_card_risk_accumulation", 8))
+            codes.append("SEQ_CARD_RISK_ACCUMULATION")
+            reasons.append(
+                reason(
+                    "Card has {count:d} prior transactions with elevated risk scores (pattern of sustained anomalies).",
+                    count=anomalous_prior,
+                )
+            )
+        elif anomalous_prior >= 2:
+            score += int(thresholds.get("score_card_risk_accumulation_low", 4))
+            codes.append("SEQ_CARD_RISK_BUILDING")
+            reasons.append(
+                reason(
+                    "Card has {count:d} prior transactions with elevated risk scores.",
+                    count=anomalous_prior,
+                )
+            )
 
     return score, codes, reasons, evidence
 

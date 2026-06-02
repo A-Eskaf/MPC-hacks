@@ -9,13 +9,150 @@ import {
 } from './api';
 import {useKeyboardNav} from './hooks/useKeyboardNav';
 import {useFeedbackLoop} from './hooks/useFeedbackLoop';
+import {useTimezone} from './hooks/useTimezone';
 import TopBar from './components/TopBar';
 import Sidebar from './components/Sidebar';
 import ReviewPanel from './components/ReviewPanel';
 import AuditLog from './components/AuditLog';
 
-const FLOOR = 35;
+const FLOOR = 34;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const SHORTCUTS = [
+    ['J', 'Move to the NEXT transaction in the list (go forward)'],
+    ['K', 'Move to the PREVIOUS transaction in the list (go back)'],
+    ['A', 'APPROVE — mark this transaction as legitimate (looks normal)'],
+    ['D', 'DISMISS — mark this as a false alarm (system was probably wrong)'],
+    ['E', 'ESCALATE — send to a senior analyst for urgent review'],
+    ['Z', 'UNDO — reverse your very last decision'],
+    ['/', 'Jump into the search box so you can type immediately'],
+    ['Escape', 'Clear the search text, or close this help guide'],
+    [
+        '1–5',
+        'Switch between evidence tabs: Card History, Device, IP, Store, Timeline',
+    ],
+    ['← / →', 'Browse other transactions from the same card'],
+    ['?', 'Open or close this help guide'],
+];
+
+const TERM_DEFINITIONS = [
+    [
+        'Fraud Score (0–100)',
+        'A number the system assigns to every suspicious transaction. Higher = more dangerous. Think of it like a threat level: 100 is the worst, 0 is completely safe. Anything above the threshold appears in your review queue.',
+    ],
+    [
+        'Risk Level (Critical / High / Needs Review / Low)',
+        'A color-coded label based on the fraud score. 🔴 Critical = act immediately. 🟠 High = act soon. 🟡 Needs Review = use your judgment. 🟢 Low = probably safe.',
+    ],
+    [
+        'Score Threshold',
+        'The minimum score a transaction must have to appear in your Priority Queue. Example: threshold of 35 means only transactions scoring 35 or above are shown. You can adjust this with the slider.',
+    ],
+    [
+        'Base Threshold',
+        'The threshold the fraud-detection model recommends based on past data. It is calculated automatically.',
+    ],
+    [
+        'Active Threshold',
+        'The threshold you are currently using. It may differ from the base if you have moved the sensitivity sliders in Settings.',
+    ],
+    [
+        'Fraud Signal',
+        'A specific reason the system flagged this transaction. Examples: "amount is 5× larger than usual for this card", "card used in two different countries within 10 minutes", "brand-new device never seen before".',
+    ],
+    [
+        'Priority Queue',
+        'The list on the left that you should review RIGHT NOW. Every transaction here scores above the threshold.',
+    ],
+    [
+        'Lower Priority Queue',
+        'Transactions that scored below the threshold. They may still be fraud but are less urgent. Review these after the priority queue is clear.',
+    ],
+    [
+        'Review History (Audit Log)',
+        'A complete record of every Approve / Dismiss / Escalate decision made in this session, with timestamps.',
+    ],
+    [
+        'Approve ✓',
+        'You reviewed it and it looks legitimate. The transaction continues normally.',
+    ],
+    [
+        'Dismiss ✕',
+        'You think the system made a mistake (false alarm). The transaction is moved to lower priority.',
+    ],
+    [
+        'Escalate 🚨',
+        'This looks like serious fraud that needs a senior analyst immediately. It is marked URGENT.',
+    ],
+];
+
+const FILTER_DEFINITIONS = [
+    [
+        'Search Box',
+        'Type anything to find a specific transaction. Works with: transaction ID (e.g. tx_001002), store name, card number, device ID, IP address, or any fraud reason text.',
+    ],
+    [
+        'Risk Level Buttons',
+        'Toggle which severity levels appear in the list. Want only the most dangerous? Click just Critical and High. All four are ON by default.',
+    ],
+    [
+        'Payment Type Filter',
+        'Narrows the list to one payment method: All Types, Online (internet purchase), In-Person (card swipe at a store), or ATM.',
+    ],
+    [
+        'Sort Order',
+        'Changes how the list is ordered. "Highest Risk First" is recommended — it puts the most dangerous transactions at the top.',
+    ],
+    [
+        'Score Threshold Slider',
+        'Drag right → raise the minimum score → see fewer but riskier transactions. Drag left → lower it → see more, including borderline cases.',
+    ],
+    [
+        'False Alarm Cost (in Settings)',
+        'How costly it is when a normal transaction gets flagged by mistake. Raising this makes the tool more lenient (fewer reviews).',
+    ],
+    [
+        'Missed Fraud Cost (in Settings)',
+        'How costly it is when real fraud slips through undetected. Raising this makes the tool stricter (more reviews).',
+    ],
+];
+
+const COLOR_LEGEND = [
+    [
+        '🔴 Critical — Dark Red',
+        '#EF4444',
+        'Score 80–100. INVESTIGATE IMMEDIATELY. Highest danger.',
+    ],
+    [
+        '🟠 High Risk — Orange',
+        '#F97316',
+        'Score 60–79. Review SOON. Serious concern.',
+    ],
+    [
+        '🟡 Needs Review — Yellow',
+        '#EAB308',
+        'Score 40–59. Use your JUDGMENT. Could go either way.',
+    ],
+    [
+        '🟢 Low Risk — Green',
+        '#22C55E',
+        'Score below 40. Lowest concern, likely normal behavior.',
+    ],
+    [
+        '🔵 Selected / Active — Blue',
+        '#1A6BFF',
+        'The item you are currently looking at, or a setting that is turned ON.',
+    ],
+    [
+        '⬜ Light Blue Row',
+        '#DBEAFE',
+        'In comparison tables, the transaction you are currently reviewing is highlighted in light blue so you can find it easily.',
+    ],
+    [
+        '⬜ Gray Text',
+        '#64748B',
+        'Secondary information — not the main thing to focus on.',
+    ],
+];
 
 export default function App() {
     const [transactions, setTransactions] = useState([]);
@@ -42,6 +179,8 @@ export default function App() {
     const [fraudCost, setFraudCost] = useState(8);
     const [showTuning, setShowTuning] = useState(false);
     const [cutoffOverride, setCutoffOverride] = useState(null);
+
+    const timezone = useTimezone(); // auto-detected from your IP address
 
     const [activeTabIndex, setActiveTabIndex] = useState(0);
     const [cardTimelineIndex, setCardTimelineIndex] = useState(0);
@@ -217,58 +356,13 @@ export default function App() {
     });
 
     return (
-        <div className='flex flex-col h-screen' style={{background: '#0B1221'}}>
+        <div className='flex flex-col h-screen' style={{background: '#F1F5F9'}}>
             <TopBar
                 stats={stats}
                 showAudit={showAudit}
                 onToggleAudit={() => setShowAudit((v) => !v)}
-                onToggleTuning={() => setShowTuning((v) => !v)}
-                showTuning={showTuning}
+                onToggleHelp={() => setShowHelp((v) => !v)}
             />
-
-            {showTuning && (
-                <div
-                    className='px-6 py-3 grid grid-cols-1 md:grid-cols-2 gap-4'
-                    style={{
-                        background: '#121D30',
-                        borderBottom: '1px solid rgba(255,255,255,0.1)',
-                    }}
-                >
-                    <label className='text-xs' style={{color: '#8A95A8'}}>
-                        False positive cost: {fpCost}
-                        <input
-                            type='range'
-                            min={1}
-                            max={10}
-                            value={fpCost}
-                            onChange={(e) => setFpCost(Number(e.target.value))}
-                            className='w-full mt-1'
-                            style={{accentColor: '#1A6BFF'}}
-                        />
-                    </label>
-                    <label className='text-xs' style={{color: '#8A95A8'}}>
-                        Missed fraud cost: {fraudCost}
-                        <input
-                            type='range'
-                            min={1}
-                            max={10}
-                            value={fraudCost}
-                            onChange={(e) =>
-                                setFraudCost(Number(e.target.value))
-                            }
-                            className='w-full mt-1'
-                            style={{accentColor: '#1A6BFF'}}
-                        />
-                    </label>
-                    <div
-                        className='text-xs col-span-full'
-                        style={{color: '#C8D0DE'}}
-                    >
-                        Ratio: {(fraudCost / fpCost).toFixed(1)}x. Cutoff now{' '}
-                        {effectiveCutoff} (base {baseCutoff}).
-                    </div>
-                </div>
-            )}
 
             <div className='flex flex-1 overflow-hidden'>
                 <Sidebar
@@ -302,6 +396,7 @@ export default function App() {
                     onUndo={handleUndo}
                     canUndo={canUndo}
                     toast={toast}
+                    timezone={timezone}
                 />
 
                 {showAudit && (
@@ -309,6 +404,7 @@ export default function App() {
                         audit={audit}
                         onUndoLatest={handleUndo}
                         canUndoLatest={canUndo}
+                        timezone={timezone}
                     />
                 )}
             </div>
@@ -316,51 +412,146 @@ export default function App() {
             {showHelp && (
                 <div
                     className='fixed inset-0 z-50 flex items-center justify-center'
-                    style={{background: 'rgba(0,0,0,0.7)'}}
+                    style={{background: 'rgba(15,23,42,0.42)'}}
                     onClick={() => setShowHelp(false)}
                 >
                     <div
-                        className='rounded-xl p-6 max-w-xl w-full mx-4'
+                        className='rounded-xl p-6 max-w-5xl w-full mx-4 max-h-[84vh] overflow-y-auto'
                         style={{
-                            background: '#121D30',
-                            border: '1px solid rgba(255,255,255,0.15)',
+                            background: '#FFFFFF',
+                            border: '1px solid #CBD5E1',
                         }}
                         onClick={(e) => e.stopPropagation()}
                     >
-                        <div className='text-white font-semibold mb-3'>
-                            Keyboard Shortcuts
-                        </div>
-                        <div className='grid grid-cols-2 gap-2 text-sm'>
-                            {[
-                                ['J', 'Next in queue'],
-                                ['K', 'Previous in queue'],
-                                ['A', 'Approve current'],
-                                ['D', 'Dismiss current'],
-                                ['E', 'Escalate current'],
-                                ['Z', 'Undo last action'],
-                                ['/', 'Focus search'],
-                                ['Escape', 'Clear search / close modal'],
-                                ['1-5', 'Jump to context tab'],
-                                ['← / →', 'Card timeline tiles'],
-                                ['?', 'Toggle this overlay'],
-                            ].map(([k, v]) => (
-                                <div
-                                    key={k}
-                                    className='flex items-center gap-2'
-                                >
-                                    <kbd
-                                        className='px-2 py-0.5 rounded text-xs'
-                                        style={{
-                                            background: '#152035',
-                                            color: '#7CB3FF',
-                                            border: '1px solid rgba(255,255,255,0.15)',
-                                        }}
-                                    >
-                                        {k}
-                                    </kbd>
-                                    <span style={{color: '#C8D0DE'}}>{v}</span>
+                        {/* Header */}
+                        <div className='flex items-center justify-between mb-4'>
+                            <div>
+                                <div className='font-bold text-lg' style={{color: '#0F172A'}}>
+                                    Quick Start Guide
                                 </div>
-                            ))}
+                                <div className='text-sm' style={{color: '#64748B'}}>
+                                    Everything you need to review your first transaction in under 5 minutes.
+                                </div>
+                            </div>
+                            <button
+                                onClick={() => setShowHelp(false)}
+                                className='px-3 py-1.5 rounded text-xs font-medium'
+                                style={{background: '#F1F5F9', color: '#475569', border: '1px solid #E2E8F0'}}
+                            >
+                                ✕ Close
+                            </button>
+                        </div>
+
+                        <div className='grid grid-cols-1 lg:grid-cols-3 gap-6'>
+
+                            {/* Column 1 — How to do your job */}
+                            <section>
+                                <div className='text-sm font-bold mb-3' style={{color: '#0F172A'}}>
+                                    📋 Your 4-Step Workflow
+                                </div>
+                                {[
+                                    ['1', '#1A6BFF', 'Pick a transaction', 'Click any item in the left panel. Start from the top — those are the most dangerous (highest risk score).'],
+                                    ['2', '#F97316', 'Read why it was flagged', 'The center panel shows the red warning box — "Why This Was Flagged". Each line is a specific reason the system found suspicious.'],
+                                    ['3', '#8B5CF6', 'Investigate (optional)', 'Click the tabs below the warning box — Card History, Device History, etc. — to see patterns. Multiple cards from one device? Big red flag.'],
+                                    ['4', '#22C55E', 'Make your decision', 'Use the 3 buttons at the bottom: ✓ Approve (looks fine), ✕ Dismiss (false alarm), or 🚨 Escalate (serious fraud, needs a manager).'],
+                                ].map(([num, color, title, body]) => (
+                                    <div key={num} className='flex gap-3 mb-3'>
+                                        <div
+                                            className='flex-shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold text-white'
+                                            style={{background: color}}
+                                        >
+                                            {num}
+                                        </div>
+                                        <div>
+                                            <div className='text-xs font-semibold' style={{color: '#0F172A'}}>{title}</div>
+                                            <div className='text-xs mt-0.5' style={{color: '#475569'}}>{body}</div>
+                                        </div>
+                                    </div>
+                                ))}
+
+                                <div className='mt-4 rounded p-3 text-xs' style={{background: '#FFF7ED', border: '1px solid #FED7AA', color: '#92400E'}}>
+                                    <strong>When in doubt:</strong> If a transaction looks suspicious but you're not sure, click <strong>🚨 Escalate</strong>. It's better to send something to a manager than to approve real fraud.
+                                </div>
+                            </section>
+
+                            {/* Column 2 — What things mean */}
+                            <section>
+                                <div className='text-sm font-bold mb-3' style={{color: '#0F172A'}}>
+                                    🎨 Colors &amp; Risk Scores
+                                </div>
+                                <div className='text-xs mb-2' style={{color: '#475569'}}>
+                                    Every transaction gets a <strong>Risk Score from 0 to 100</strong>. Higher = more suspicious. The score is shown as a colored badge.
+                                </div>
+                                {[
+                                    ['#EF4444', '🔴 Critical (80–100)', 'INVESTIGATE IMMEDIATELY. This is the highest alert level.'],
+                                    ['#F97316', '🟠 High Risk (60–79)', 'Review soon. Strong fraud signals present.'],
+                                    ['#EAB308', '🟡 Needs Review (40–59)', 'Use your judgment. Could be fraud or could be fine.'],
+                                    ['#22C55E', '🟢 Low Risk (below 40)', 'Lowest concern. Probably normal behavior.'],
+                                ].map(([color, name, meaning]) => (
+                                    <div key={name} className='flex gap-2 mb-2 rounded p-2' style={{background: '#F8FAFC', border: '1px solid #E2E8F0'}}>
+                                        <span className='flex-shrink-0 w-3 h-3 mt-0.5 rounded-full' style={{background: color}} />
+                                        <div>
+                                            <div className='text-xs font-semibold' style={{color: '#0F172A'}}>{name}</div>
+                                            <div className='text-xs' style={{color: '#475569'}}>{meaning}</div>
+                                        </div>
+                                    </div>
+                                ))}
+
+                                <div className='text-sm font-bold mt-4 mb-2' style={{color: '#0F172A'}}>
+                                    🔍 The Left Panel (Filters)
+                                </div>
+                                {[
+                                    ['Search box', 'Type a transaction ID, store name, card, or any keyword to find it instantly.'],
+                                    ['Risk level buttons', 'Toggle which risk levels to show. Click a colored button to hide or show that category.'],
+                                    ['Payment Type dropdown', 'Filter to only Online, In-Person, or ATM transactions.'],
+                                    ['Sort Order dropdown', '"Highest Risk First" is the recommended default — keeps the most dangerous at top.'],
+                                    ['Score Distribution Chart', 'The bar chart shows how many transactions fall in each score range. Drag the yellow line to change the minimum score threshold.'],
+                                ].map(([term, meaning]) => (
+                                    <div key={term} className='mb-1 text-xs'>
+                                        <span className='font-semibold' style={{color: '#0F172A'}}>{term}:</span>{' '}
+                                        <span style={{color: '#475569'}}>{meaning}</span>
+                                    </div>
+                                ))}
+                            </section>
+
+                            {/* Column 3 — Keyboard shortcuts */}
+                            <section>
+                                <div className='text-sm font-bold mb-3' style={{color: '#0F172A'}}>
+                                    ⌨️ Keyboard Shortcuts
+                                </div>
+                                <div className='text-xs mb-2' style={{color: '#475569'}}>
+                                    Using keyboard shortcuts makes reviewing much faster once you're comfortable.
+                                </div>
+                                <div className='space-y-1.5'>
+                                    {SHORTCUTS.map(([k, v]) => (
+                                        <div key={k} className='flex items-start gap-2 text-xs'>
+                                            <kbd
+                                                className='flex-shrink-0 px-2 py-0.5 rounded font-mono font-bold'
+                                                style={{background: '#EFF6FF', color: '#1A6BFF', border: '1px solid #BFDBFE'}}
+                                            >
+                                                {k}
+                                            </kbd>
+                                            <span style={{color: '#475569'}}>{v}</span>
+                                        </div>
+                                    ))}
+                                </div>
+
+                                <div className='text-sm font-bold mt-4 mb-2' style={{color: '#0F172A'}}>
+                                    📂 Evidence Tabs (in the center panel)
+                                </div>
+                                {[
+                                    ['1 — Card History', 'Other transactions on the same card. Many transactions in a short time = possible card testing.'],
+                                    ['2 — Device History', 'Other transactions from the same phone/computer. One device + many cards = coordinated fraud.'],
+                                    ['3 — IP Address History', 'Other transactions from the same internet connection.'],
+                                    ['4 — Store History', 'Other transactions at the same merchant. Shows if the amount is unusually large.'],
+                                    ['5 — Activity Timeline', 'Everything that happened on all cards/devices within 30 minutes of this transaction.'],
+                                ].map(([tab, meaning]) => (
+                                    <div key={tab} className='mb-1 text-xs'>
+                                        <span className='font-semibold' style={{color: '#0F172A'}}>{tab}:</span>{' '}
+                                        <span style={{color: '#475569'}}>{meaning}</span>
+                                    </div>
+                                ))}
+                            </section>
                         </div>
                     </div>
                 </div>

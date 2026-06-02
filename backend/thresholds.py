@@ -43,12 +43,12 @@ def calibrate(profile: dict[str, Any]) -> dict[str, Any]:
     "card_amount_zscore_high": 3.5,
     "category_amount_high_pct": 0.92,
 
-    # Device/IP reuse
-    "device_suspicious_cards": _pct(device_card_counts, 90, 3),
-    "device_high_cards": _pct(device_card_counts, 97, 5),
+    # Device/IP reuse — lowered floors to catch cross-card sharing earlier
+    "device_suspicious_cards": _pct(device_card_counts, 90, 2),
+    "device_high_cards": _pct(device_card_counts, 97, 3),
     "device_suspicious_cards_1h": _pct(device_card_counts_1h, 90, 2),
-    "ip_suspicious_cards": _pct(ip_card_counts, 90, 3),
-    "ip_high_cards": _pct(ip_card_counts, 97, 5),
+    "ip_suspicious_cards": _pct(ip_card_counts, 90, 2),
+    "ip_high_cards": _pct(ip_card_counts, 97, 4),
     "ip_low_device_ratio": 2,
 
     # Velocity
@@ -66,28 +66,28 @@ def calibrate(profile: dict[str, Any]) -> dict[str, Any]:
     "card_min_history": 3,
 
     # Per-family caps
-    "cap_amount_family": 25,
+    "cap_amount_family": 28,
     "cap_device_ip_family": 30,
     "cap_velocity_family": 20,
-    "cap_geo_family": 15,
+    "cap_geo_family": 20,
     "cap_merchant_family": 15,
-    "cap_sequence_family": 20,
+    "cap_sequence_family": 25,
 
     # Absolute floor for dynamic cutoff
-    "flag_floor": 35,
+    "flag_floor": 34,
 
     # Score points
     "score_amount_suspicious": 12,
-    "score_amount_high": 22,
+    "score_amount_high": 25,
     "score_amount_cat_high": 6,
     "score_device_suspicious": 10,
-    "score_device_high": 18,
+    "score_device_high": 20,
     "score_ip_suspicious": 6,
     "score_ip_high": 12,
     "score_velocity_suspicious": 12,
     "score_velocity_high": 20,
-    "score_geo_new_country": 12,
-    "score_geo_country_mismatch": 4,
+    "score_geo_new_country": 15,
+    "score_geo_country_mismatch": 6,
     "score_merchant_burst_suspicious": 8,
     "score_merchant_burst_high": 15,
     "score_seq_rapid_switch": 6,
@@ -95,6 +95,11 @@ def calibrate(profile: dict[str, Any]) -> dict[str, Any]:
     "score_seq_hi_after_lo": 9,
     "score_seq_burst_new_country": 10,
     "score_seq_temporal_cluster": 8,
+    "score_channel_anomaly": 8,
+    "score_first_high_risk_category": 7,
+    "score_time_anomaly": 6,
+    "score_card_risk_accumulation": 8,
+    "score_card_risk_accumulation_low": 4,
 
     "high_risk_categories": sorted(cat_high_risk),
   }
@@ -108,8 +113,8 @@ def _apply_globals(cfg: dict[str, Any]) -> None:
   globals().update({
     "THRESHOLDS": cfg,
     "RISK_LABEL_BANDS": {
-      "low": (0, 34),
-      "review": (35, 54),
+      "low": (0, 33),
+      "review": (34, 54),
       "high": (55, 74),
       "critical": (75, 100),
     },

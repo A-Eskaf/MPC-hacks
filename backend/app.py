@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from profiler import run_profiler
 from detector import score_transactions
+from ip_enrichment import enrich_ips, build_card_ip_profile
 import thresholds as T
 
 BASE_DIR = Path(__file__).parent.parent
@@ -48,6 +49,8 @@ _tx_index: dict[str, int] = {}
 _reviews: dict[str, dict[str, Any]] = {}
 _audit_log: list[dict[str, Any]] = []
 _base_cutoff: int = int(T.THRESHOLDS.get("flag_floor", 35))
+_ip_data: dict[str, dict[str, Any]] = {}
+_card_ip_profiles: dict[str, dict[str, Any]] = {}
 
 
 def _log_missingness_violations(df: pd.DataFrame) -> None:
@@ -68,7 +71,7 @@ def _log_missingness_violations(df: pd.DataFrame) -> None:
 
 @app.on_event("startup")
 async def startup_event() -> None:
-    global _transactions, _tx_index, _base_cutoff
+    global _transactions, _tx_index, _base_cutoff, _ip_data, _card_ip_profiles
 
     print("\n[app] Running profiler...")
     profile = run_profiler(str(TRANSACTIONS), verbose=True)
@@ -87,6 +90,31 @@ async def startup_event() -> None:
 
     if _transactions:
         _base_cutoff = int(_transactions[0].get("flag_cutoff", int(T.THRESHOLDS.get("flag_floor", 35))))
+
+    # IP intelligence enrichment (context layer, does NOT affect scores)
+    all_ips = [str(r.get("ip_address", "")) for r in _transactions if r.get("ip_address")]
+    print("[app] Enriching IP intelligence...")
+    _ip_data = enrich_ips(all_ips)
+    _card_ip_profiles = build_card_ip_profile(_transactions, _ip_data)
+
+    # Attach IP context to each transaction (read-only context for reviewers)
+    for r in _transactions:
+        ip = r.get("ip_address")
+        if ip and str(ip) in _ip_data:
+            ip_info = _ip_data[str(ip)]
+            r["ip_context"] = ip_info
+            # Check if IP country mismatches cardholder country
+            ip_country = ip_info.get("countryCode", "")
+            card_country = r.get("cardholder_country", "")
+            r["ip_context"]["geo_mismatch"] = bool(
+                ip_country and card_country and ip_country != card_country
+            )
+        else:
+            r["ip_context"] = None
+
+        # Attach card-level IP profile
+        card_id = str(r.get("card_id", ""))
+        r["card_ip_profile"] = _card_ip_profiles.get(card_id)
 
     _write_flagged_csv(_transactions, FLAGGED_CSV, _base_cutoff)
     flagged_count = sum(1 for r in _transactions if r["fraud_score"] >= _base_cutoff)
@@ -270,7 +298,7 @@ def post_review(req: ReviewRequest):
 
     _reviews[req.tx_id] = review
     _audit_log.append(review)
-    return {"ok": True, "review": review, "stats": get_stats()}
+    return {"ok": True, "review": review, "stats": get_stats(cutoff=None)}
 
 
 class FeedbackRequest(BaseModel):
